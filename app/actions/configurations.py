@@ -49,6 +49,16 @@ def _study_reference() -> dict:
     return _reference("list_studies", search=_SEARCH, resolve=_RESOLVE)
 
 
+# The subject type Movebank observations have always carried.
+DEFAULT_SUBJECT_TYPE = "unassigned"
+
+
+def _blank_subject_type_is_the_default(cls, value):
+    if isinstance(value, str):
+        value = value.strip()
+    return value or DEFAULT_SUBJECT_TYPE
+
+
 class AuthenticateConfig(AuthActionConfiguration, ExecutableActionMixin):
     username: str
     password: SecretStr = Field(..., format="password")
@@ -71,6 +81,16 @@ class PullObservationsConfig(PullActionConfiguration):
             "Override this on a manual run to backfill historical data."
         ),
     )
+    subject_type: str = Field(
+        DEFAULT_SUBJECT_TYPE,
+        title="Subject type",
+        description=(
+            "The EarthRanger subject type given to animals seen for the first time, for example elephant "
+            "or cape_vulture. Defaults to unassigned. Animals already in EarthRanger keep their type."
+        ),
+    )
+
+    _subject_type = validator("subject_type", pre=True, allow_reuse=True)(_blank_subject_type_is_the_default)
 
     @classmethod
     def ui_schema(cls, *args, **kwargs):
@@ -84,6 +104,9 @@ class PullEventsForIndividualConfig(InternalActionConfiguration):
     study_id: str
     individual: Individual
     maximum_lookback_hours: int = 24
+    subject_type: str = DEFAULT_SUBJECT_TYPE
+
+    _subject_type = validator("subject_type", pre=True, allow_reuse=True)(_blank_subject_type_is_the_default)
 
 
 # Executable, NOT scheduled — must not subclass PullActionConfiguration

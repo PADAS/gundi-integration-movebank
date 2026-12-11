@@ -401,6 +401,7 @@ async def action_pull_observations(integration, action_config: PullObservationsC
                 study_id=action_config.study_id,
                 individual=ind,
                 maximum_lookback_hours=action_config.maximum_lookback_hours,
+                subject_type=action_config.subject_type,
             ),
         )
         triggered += 1
@@ -610,7 +611,9 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
 
             observations = [
                 obs for event in events
-                if (obs := build_observation(event=event, device_name=device_name)) is not None
+                if (obs := build_observation(
+                    event=event, device_name=device_name, subject_type=action_config.subject_type
+                )) is not None
             ]
 
             # Overflow guard (as in the backfill): a window too dense to send in
