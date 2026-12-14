@@ -208,3 +208,11 @@ def test_every_annotated_action_is_a_registered_reference_action():
     for action in annotated:
         assert action in handlers, f"no handler for annotated action '{action}'"
         assert issubclass(handlers[action][1], ReferenceActionConfiguration)
+
+
+@pytest.mark.parametrize("configured, expected", [(None, "unassigned"), ("", "unassigned"), ("  elephant ", "elephant")])
+def test_subject_type_defaults_to_unassigned(configured, expected):
+    extra = {} if configured is None else {"subject_type": configured}
+
+    assert PullObservationsConfig(study_id="12345", **extra).subject_type == expected
+    assert PullEventsForIndividualConfig(study_id="12345", individual=INDIVIDUAL, **extra).subject_type == expected

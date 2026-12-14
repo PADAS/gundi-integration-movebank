@@ -3694,3 +3694,41 @@ async def test_pull_events_shrinks_window_when_time_runs_out_between_sensors(
     assert retry_start == first_start
     assert retry_end - retry_start == timedelta(days=2.5)
     assert mock_send.await_count > 0
+
+
+@pytest.mark.asyncio
+async def test_pull_observations_passes_the_subject_type_to_each_individual(
+        mocker, integration, mock_auth_config, mock_movebank_client
+):
+    mock_movebank_client.get_individuals_by_study = AsyncMock(return_value=[INDIVIDUAL_ROW])
+    mock_trigger = mocker.patch("app.actions.handlers.trigger_action", AsyncMock())
+
+    await action_pull_observations(
+        integration=integration,
+        action_config=PullObservationsConfig(study_id="12345", subject_type="elephant"),
+    )
+
+    assert mock_trigger.await_args.kwargs["config"].subject_type == "elephant"
+
+
+@pytest.mark.asyncio
+async def test_pull_events_sends_the_configured_subject_type(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store
+):
+    mock_movebank_client.get_individual_events_by_time = make_events_generator(
+        [_gps_event(100, "2026-01-01 10:00:00.000")]
+    )
+    mock_send = mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    await action_pull_events_for_individual(
+        integration=integration, action_config=_sub_action_config(subject_type="elephant")
+    )
+
+    sent = [obs for call in mock_send.await_args_list for obs in call.kwargs["observations"]]
+    assert [obs["subject_type"] for obs in sent] == ["elephant"]
+
+
+def test_type_description_defaults_to_the_portal_text():
+    from app import settings
+
+    assert settings.INTEGRATION_TYPE_DESCRIPTION == "Two-way exchange of animal tracking data with Movebank studies."

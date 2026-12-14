@@ -4,6 +4,8 @@ from typing import Optional
 
 from dateutil.parser import parse as parse_date
 
+from app.actions.configurations import DEFAULT_SUBJECT_TYPE
+
 logger = logging.getLogger(__name__)
 
 
@@ -42,7 +44,7 @@ def _is_valid_coordinate_pair(*, lat: float, lon: float) -> bool:
     return -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0
 
 
-def build_observation(*, event: dict, device_name: str) -> Optional[dict]:
+def build_observation(*, event: dict, device_name: str, subject_type: str = DEFAULT_SUBJECT_TYPE) -> Optional[dict]:
     """Transform one Movebank event record into a Gundi v2 observation dict.
 
     Returns None for events that can't be used (bad timestamp, no individual_id,
@@ -104,7 +106,7 @@ def build_observation(*, event: dict, device_name: str) -> Optional[dict]:
         "source": individual_id,
         "source_name": device_name,
         "type": "tracking-device",
-        "subject_type": "unassigned",
+        "subject_type": subject_type,
         "recorded_at": recorded_at.isoformat(),
         "location": {"lat": y, "lon": x},
         "additional": additional,
