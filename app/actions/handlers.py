@@ -34,11 +34,11 @@ from app.actions.configurations import (
 from app.actions import reference_data
 from app.actions.transform import _ensure_utc, build_observation, chunks
 from app.services import movebank_schedule, reference_cache
-from app.services.action_scheduler import crontab_schedule, trigger_action
+from app.services.action_scheduler import crontab_schedule, trigger_action, trigger_actions
 from app.services.activity_logger import activity_logger
 from app.services.errors import IntegrationRateLimitError
 from app.services.gundi import send_observations_to_gundi
-from app.services.movebank_connections import movebank_slot, NoConnectionSlot
+from app.services.movebank_connections import movebank_slot, NoConnectionSlot, wait_for_movebank_slot
 from app.services.state import IntegrationStateManager
 
 
@@ -389,7 +389,8 @@ async def action_pull_observations(integration, action_config: PullObservationsC
     )
     try:
         async with mb_client as mb:
-            async with movebank_slot(auth_config.username):
+            async with wait_for_movebank_slot(
+                    auth_config.username, wait_seconds=settings.STUDY_LISTING_SLOT_WAIT_SECONDS):
                 individual_rows = await mb.get_individuals_by_study(study_id=action_config.study_id)
     except NoConnectionSlot:
         # Movebank connection budget exhausted (e.g. a backfill is saturating it).
@@ -404,21 +405,50 @@ async def action_pull_observations(integration, action_config: PullObservationsC
     individuals = list(generate_individuals(individual_rows))
     logger.info(f"{len(individuals)} individuals found for study {action_config.study_id}")
 
-    triggered = 0
-    for ind in individuals:
-        await trigger_action(
+    now = time.time()
+    snapshot = await movebank_schedule.read_schedule(integration_id)
+    schedule_enabled = settings.PULL_SCHEDULE_ENABLED
+    due = _due_individuals(individuals, snapshot, now=now)
+    # With the schedule off every bird is still triggered (the per-bird guard
+    # does the skipping), but only the due ones are marked as waiting: the
+    # per-bird action skips a not-due bird without clearing its mark.
+    triggered = due if schedule_enabled else individuals
+    if due:
+        await movebank_schedule.mark_waiting(integration_id, [i.id for i in due], now)
+    if triggered:
+        await trigger_actions(
             integration_id=integration_id,
             action_id="pull_events_for_individual",
-            config=PullEventsForIndividualConfig(
-                study_id=action_config.study_id,
-                individual=ind,
-                maximum_lookback_hours=action_config.maximum_lookback_hours,
-                subject_type=action_config.subject_type,
-            ),
+            configs=[
+                PullEventsForIndividualConfig(
+                    study_id=action_config.study_id,
+                    individual=ind,
+                    maximum_lookback_hours=action_config.maximum_lookback_hours,
+                    subject_type=action_config.subject_type,
+                    number_of_events_at_trigger=ind.number_of_events,
+                )
+                for ind in triggered
+            ],
         )
-        triggered += 1
 
-    return {"individuals_found": len(individuals), "sub_actions_triggered": triggered}
+    return {
+        "individuals_found": len(individuals),
+        "due": len(due),
+        "sub_actions_triggered": len(triggered),
+        "not_due": len(individuals) - len(due),
+    }
+
+
+def _due_individuals(individuals, snapshot, *, now: float) -> list:
+    """The individuals the schedule says are due now (all of them when the
+    schedule is empty, as it is after a Redis error)."""
+    return [
+        ind for ind in individuals
+        if movebank_schedule.is_due(
+            snapshot.entries.get(ind.id), now=now, number_of_events=ind.number_of_events,
+            forced=ind.id in snapshot.forced, schedule_enabled=settings.PULL_SCHEDULE_ENABLED,
+        )
+    ]
 
 
 @activity_logger()

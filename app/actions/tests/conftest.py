@@ -21,7 +21,7 @@ def mock_connection_slot(mocker):
     async def _noop_slot(username, **kwargs):
         yield
 
-    mocker.patch("app.actions.handlers.wait_for_movebank_slot", side_effect=_noop_slot, create=True)
+    mocker.patch("app.actions.handlers.wait_for_movebank_slot", side_effect=_noop_slot)
     return mocker.patch("app.actions.handlers.movebank_slot", side_effect=_noop_slot)
 
 

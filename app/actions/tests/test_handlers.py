@@ -39,21 +39,23 @@ async def test_pull_observations_triggers_subaction_per_individual(
 ):
     second_row = {**INDIVIDUAL_ROW, "id": "222", "nick_name": "Bubo"}
     mock_movebank_client.get_individuals_by_study = AsyncMock(return_value=[INDIVIDUAL_ROW, second_row])
-    mock_trigger = mocker.patch("app.actions.handlers.trigger_action", AsyncMock())
+    mock_trigger = mocker.patch("app.actions.handlers.trigger_actions", AsyncMock())
 
     result = await action_pull_observations(
         integration=integration,
         action_config=PullObservationsConfig(study_id="12345", maximum_lookback_hours=48),
     )
 
-    assert result == {"individuals_found": 2, "sub_actions_triggered": 2}
-    assert mock_trigger.await_count == 2
-    _, kwargs = mock_trigger.await_args_list[0]
+    assert result == {"individuals_found": 2, "due": 2, "sub_actions_triggered": 2, "not_due": 0}
+    assert mock_trigger.await_count == 1
+    kwargs = mock_trigger.await_args.kwargs
     assert kwargs["integration_id"] == str(integration.id)
     assert kwargs["action_id"] == "pull_events_for_individual"
-    assert kwargs["config"].study_id == "12345"
-    assert kwargs["config"].individual.id == "111"
-    assert kwargs["config"].maximum_lookback_hours == 48
+    configs = kwargs["configs"]
+    assert len(configs) == 2
+    assert configs[0].study_id == "12345"
+    assert configs[0].individual.id == "111"
+    assert configs[0].maximum_lookback_hours == 48
 
 
 @pytest.mark.asyncio
@@ -62,15 +64,150 @@ async def test_pull_observations_skips_unparseable_individuals(
 ):
     bad_row = {**INDIVIDUAL_ROW, "id": "333", "number_of_events": "not-a-number"}
     mock_movebank_client.get_individuals_by_study = AsyncMock(return_value=[INDIVIDUAL_ROW, bad_row])
-    mock_trigger = mocker.patch("app.actions.handlers.trigger_action", AsyncMock())
+    mock_trigger = mocker.patch("app.actions.handlers.trigger_actions", AsyncMock())
 
     result = await action_pull_observations(
         integration=integration,
         action_config=PullObservationsConfig(study_id="12345"),
     )
 
-    assert result == {"individuals_found": 1, "sub_actions_triggered": 1}
-    assert mock_trigger.await_count == 1
+    assert result == {"individuals_found": 1, "due": 1, "sub_actions_triggered": 1, "not_due": 0}
+    assert len(mock_trigger.await_args.kwargs["configs"]) == 1
+
+
+def _study_birds(mock_movebank_client, counts=(10, 20, 30)):
+    rows = [{**INDIVIDUAL_ROW, "id": i, "number_of_events": str(n)} for i, n in zip("ABC", counts)]
+    mock_movebank_client.get_individuals_by_study = AsyncMock(return_value=rows)
+
+
+def _snapshot(entries=None, forced=()):
+    from app.services.movebank_schedule import ScheduleSnapshot
+    return ScheduleSnapshot(entries=entries or {}, waiting={}, forced=set(forced))
+
+
+async def _run_study_pull():
+    return await action_pull_observations(
+        integration=_study_integration[0], action_config=PullObservationsConfig(study_id="12345"),
+    )
+
+
+_study_integration = [None]
+
+
+@pytest.fixture
+def study_pull(mocker, integration, mock_auth_config, mock_movebank_client, mock_schedule):
+    _study_integration[0] = integration
+    _study_birds(mock_movebank_client)
+    mock_trigger = mocker.patch("app.actions.handlers.trigger_actions", AsyncMock())
+    return mock_trigger
+
+
+@pytest.mark.asyncio
+async def test_study_pull_triggers_only_due_birds(study_pull, mock_schedule):
+    from app.services.movebank_schedule import BirdSchedule
+    now = time.time()
+    mock_schedule.read_schedule.return_value = _snapshot({
+        "A": BirdSchedule(due_at=now - 10, events_seen=10),
+        "B": BirdSchedule(due_at=now + 3600, events_seen=20),
+        "C": BirdSchedule(due_at=now + 3600, events_seen=29),
+    })
+
+    result = await _run_study_pull()
+
+    assert result == {"individuals_found": 3, "due": 2, "sub_actions_triggered": 2, "not_due": 1}
+    configs = study_pull.await_args.kwargs["configs"]
+    assert [c.individual.id for c in configs] == ["A", "C"]
+    assert configs[1].number_of_events_at_trigger == 30
+    assert mock_schedule.mark_waiting.await_args.args[1] == ["A", "C"]
+
+
+@pytest.mark.asyncio
+async def test_study_pull_triggers_bird_without_entry(study_pull, mock_schedule):
+    from app.services.movebank_schedule import BirdSchedule
+    now = time.time()
+    mock_schedule.read_schedule.return_value = _snapshot({
+        "A": BirdSchedule(due_at=now + 3600, events_seen=10),
+        "B": BirdSchedule(due_at=now + 3600, events_seen=20),
+    })
+
+    result = await _run_study_pull()
+
+    assert result["sub_actions_triggered"] == 1
+    assert [c.individual.id for c in study_pull.await_args.kwargs["configs"]] == ["C"]
+
+
+@pytest.mark.asyncio
+async def test_study_pull_triggers_forced_bird(study_pull, mock_schedule):
+    from app.services.movebank_schedule import BirdSchedule
+    now = time.time()
+    mock_schedule.read_schedule.return_value = _snapshot(
+        {i: BirdSchedule(due_at=now + 3600, events_seen=n) for i, n in (("A", 10), ("B", 20), ("C", 30))},
+        forced={"B"},
+    )
+
+    result = await _run_study_pull()
+
+    assert result["sub_actions_triggered"] == 1
+    assert [c.individual.id for c in study_pull.await_args.kwargs["configs"]] == ["B"]
+
+
+@pytest.mark.asyncio
+async def test_study_pull_triggers_everything_when_schedule_is_empty(study_pull, mock_schedule):
+    # read_schedule's answer on a Redis error: an empty snapshot
+    result = await _run_study_pull()
+
+    assert result == {"individuals_found": 3, "due": 3, "sub_actions_triggered": 3, "not_due": 0}
+    assert [c.individual.id for c in study_pull.await_args.kwargs["configs"]] == ["A", "B", "C"]
+
+
+@pytest.mark.asyncio
+async def test_study_pull_triggers_everything_when_switch_is_off(study_pull, mock_schedule, mocker):
+    from app.services.movebank_schedule import BirdSchedule
+    mocker.patch("app.actions.handlers.settings.PULL_SCHEDULE_ENABLED", False)
+    now = time.time()
+    # A is overdue; B and C are in the future with unchanged counts (the switch ignores count changes)
+    mock_schedule.read_schedule.return_value = _snapshot({
+        "A": BirdSchedule(due_at=now - 10, events_seen=10),
+        "B": BirdSchedule(due_at=now + 3600, events_seen=20),
+        "C": BirdSchedule(due_at=now + 3600, events_seen=29),
+    })
+
+    result = await _run_study_pull()
+
+    assert result == {"individuals_found": 3, "due": 1, "sub_actions_triggered": 3, "not_due": 2}
+    assert [c.individual.id for c in study_pull.await_args.kwargs["configs"]] == ["A", "B", "C"]
+    assert mock_schedule.mark_waiting.await_args.args[1] == ["A"]
+
+
+@pytest.mark.asyncio
+async def test_study_pull_publishes_nothing_when_no_bird_is_due(study_pull, mock_schedule):
+    from app.services.movebank_schedule import BirdSchedule
+    now = time.time()
+    mock_schedule.read_schedule.return_value = _snapshot(
+        {i: BirdSchedule(due_at=now + 3600, events_seen=n) for i, n in (("A", 10), ("B", 20), ("C", 30))}
+    )
+
+    result = await _run_study_pull()
+
+    assert result == {"individuals_found": 3, "due": 0, "sub_actions_triggered": 0, "not_due": 3}
+    assert not study_pull.called
+
+
+@pytest.mark.asyncio
+async def test_study_pull_waits_for_a_listing_slot(study_pull, mock_connection_slot, mocker):
+    from contextlib import asynccontextmanager
+    calls = []
+
+    @asynccontextmanager
+    async def _slot(username, **kwargs):
+        calls.append((username, kwargs))
+        yield
+    mocker.patch("app.actions.handlers.wait_for_movebank_slot", _slot)
+
+    await _run_study_pull()
+
+    assert len(calls) == 1
+    assert calls[0][1] == {"wait_seconds": 45}
 
 
 def _sub_action_config(**overrides):
@@ -2783,8 +2920,8 @@ async def test_pull_observations_skips_on_no_connection_slot(
     from app.services.movebank_connections import NoConnectionSlot
     def _raise(*a, **k):
         raise NoConnectionSlot("full")
-    mocker.patch("app.actions.handlers.movebank_slot", _raise)
-    mock_trigger = mocker.patch("app.actions.handlers.trigger_action", AsyncMock())
+    mocker.patch("app.actions.handlers.wait_for_movebank_slot", _raise)
+    mock_trigger = mocker.patch("app.actions.handlers.trigger_actions", AsyncMock())
 
     result = await action_pull_observations(
         integration=integration,
@@ -4047,14 +4184,14 @@ async def test_pull_observations_passes_the_subject_type_to_each_individual(
         mocker, integration, mock_auth_config, mock_movebank_client
 ):
     mock_movebank_client.get_individuals_by_study = AsyncMock(return_value=[INDIVIDUAL_ROW])
-    mock_trigger = mocker.patch("app.actions.handlers.trigger_action", AsyncMock())
+    mock_trigger = mocker.patch("app.actions.handlers.trigger_actions", AsyncMock())
 
     await action_pull_observations(
         integration=integration,
         action_config=PullObservationsConfig(study_id="12345", subject_type="elephant"),
     )
 
-    assert mock_trigger.await_args.kwargs["config"].subject_type == "elephant"
+    assert mock_trigger.await_args.kwargs["configs"][0].subject_type == "elephant"
 
 
 @pytest.mark.asyncio
