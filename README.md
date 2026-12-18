@@ -70,7 +70,7 @@ defines. It never removes the others.
 | Action | Owner | Notes |
 |---|---|---|
 | `auth` | this runner (registers it) | Also read by `gundi-movebank-dispatcher` for its Movebank credentials, through `gundi-core`'s `MBAuthActionConfig` (`username`, `password`). Renaming or adding a required field here breaks the dispatcher. |
-| `pull_observations`, `backfill`, `list_studies`, `list_individuals` | this runner | |
+| `pull_observations`, `backfill`, `reread_individuals`, `list_studies`, `list_individuals` | this runner | |
 | `push_observations` | `gundi-movebank-dispatcher` | The dispatcher refuses to send without this configuration. |
 | `permissions` | `cdip` (portal backend) | Builds the permissions file sent to Movebank. |
 | `pull_positions`, `fetch_study_individuals` | none found (stage only) | No service code reads them as of 2026-11-24. Left in place. |
