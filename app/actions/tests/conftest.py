@@ -1,3 +1,4 @@
+import json
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -63,7 +64,7 @@ def mock_schedule(mocker):
     from app.services.movebank_schedule import ScheduleSnapshot
 
     target = "app.actions.handlers.movebank_schedule"
-    return SimpleNamespace(
+    ns = SimpleNamespace(
         read_bird=mocker.patch(f"{target}.read_bird", AsyncMock(return_value=(None, False))),
         read_schedule=mocker.patch(
             f"{target}.read_schedule",
@@ -74,7 +75,39 @@ def mock_schedule(mocker):
         clear_waiting=mocker.patch(f"{target}.clear_waiting", AsyncMock(return_value=None)),
         force_due=mocker.patch(f"{target}.force_due", AsyncMock(return_value=None)),
         clear_forced=mocker.patch(f"{target}.clear_forced", AsyncMock(return_value=None)),
+        # Re-read requests, as dicts under (integration id, "reread_request",
+        # individual id). The mock_state_store fixture points this at its own
+        # dict, so a test seeds and reads requests there.
+        reread_store={},
     )
+
+    def _key(integration_id, individual_id):
+        return (str(integration_id), "reread_request", individual_id)
+
+    def _raw(integration_id, individual_id):
+        request = ns.reread_store.get(_key(integration_id, individual_id))
+        return json.dumps(request, sort_keys=True) if request else None
+
+    async def read_reread(integration_id, individual_id):
+        return _raw(integration_id, individual_id)
+
+    async def swap_reread(integration_id, individual_id, *, expected, new):
+        """The real one is a single atomic Redis script that also sets or clears
+        the forced flag; here that side effect goes through the force_due and
+        clear_forced mocks so tests can assert on it."""
+        if _raw(integration_id, individual_id) != expected:
+            return False
+        if new:
+            ns.reread_store[_key(integration_id, individual_id)] = json.loads(new)
+            await ns.force_due(integration_id, [individual_id])
+        else:
+            ns.reread_store.pop(_key(integration_id, individual_id), None)
+            await ns.clear_forced(integration_id, individual_id)
+        return True
+
+    ns.read_reread = mocker.patch(f"{target}.read_reread", AsyncMock(side_effect=read_reread))
+    ns.swap_reread = mocker.patch(f"{target}.swap_reread", AsyncMock(side_effect=swap_reread))
+    return ns
 
 
 @pytest.fixture

@@ -11,7 +11,7 @@ from app.services.movebank_schedule import (
     ERROR, FETCHED, NO_SLOT, NOT_PULLABLE, NOTHING_NEW, RATE_LIMITED, REREAD, TIME_BUDGET,
     BirdSchedule, ScheduleSnapshot,
     clear_forced, clear_waiting, force_due, is_due, mark_waiting, next_due, overdue,
-    read_bird, read_schedule, record_outcome,
+    read_bird, read_reread, read_schedule, record_outcome, swap_reread,
 )
 
 INTEGRATION = "int-1"
@@ -25,6 +25,8 @@ def mock_redis(mocker):
     client = MagicMock()
     client.pipeline.return_value = pipe
     client.pipe = pipe
+    client.eval = AsyncMock(return_value=1)
+    client.hget = AsyncMock(return_value=None)
     redis_module = MagicMock()
     redis_module.Redis.return_value = client
     redis_module.RedisError = redis_errors.RedisError
@@ -44,6 +46,13 @@ def _stored(entry: BirdSchedule) -> bytes:
 def _written_entry(pipe) -> BirdSchedule:
     call = pipe.hset.call_args
     return BirdSchedule(**json.loads(call.args[2]))
+
+
+def _conditionally_written(client):
+    """(entry, expected rev, clear-waiting flag) of the last outcome written
+    through the only-if-unchanged script."""
+    args = client.eval.await_args.args  # script, 2, key, waiting key, id, rev, entry, ttl, flag
+    return BirdSchedule(**json.loads(args[6])), args[5], args[8]
 
 
 def test_is_due_without_entry():
@@ -116,7 +125,7 @@ async def test_record_outcome_tracks_empty_streak(mock_redis):
     third = _written_entry(pipe)
     assert third.empty_streak == 0
     await record_outcome(INTEGRATION, "b1", previous=second, outcome=NO_SLOT, **kw)
-    assert _written_entry(pipe).empty_streak == 2
+    assert _conditionally_written(mock_redis)[0].empty_streak == 2
 
 
 @pytest.mark.asyncio
@@ -140,12 +149,13 @@ async def test_record_outcome_miss_keeps_last_success_and_count(mock_redis):
     prev = _entry(last_success_at=5, events_seen=10)
     await record_outcome(INTEGRATION, "b1", previous=prev, outcome=NO_SLOT, now=1000,
                          events_seen=99, clear_waiting=False, schedule_enabled=True)
-    written = _written_entry(pipe)
+    written, expected_rev, clear_flag = _conditionally_written(mock_redis)
     assert written.last_success_at == 5
     assert written.events_seen == 10
     assert written.last_outcome == NO_SLOT
     assert written.due_at == 1000
-    pipe.hdel.assert_not_called()
+    assert (expected_rev, clear_flag) == (0, "0")
+    pipe.hset.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -299,3 +309,80 @@ async def test_clear_waiting_removes_the_mark_and_swallows_redis_errors(mock_red
     with caplog.at_level(logging.WARNING):
         await clear_waiting(INTEGRATION, "b1")
     assert any(r.levelno == logging.WARNING for r in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", [NO_SLOT, RATE_LIMITED, TIME_BUDGET, ERROR, REREAD])
+async def test_an_unsuccessful_outcome_is_stored_only_if_the_entry_is_unchanged(mock_redis, outcome):
+    # Two deliveries overlap: this one read rev 3 at its start and then failed.
+    # The write goes through the script that checks the stored rev is still 3,
+    # so it cannot replace a success the other delivery has recorded meanwhile.
+    prev = _entry(last_success_at=5, events_seen=10, rev=3)
+    await record_outcome(INTEGRATION, "b1", previous=prev, outcome=outcome, now=1000,
+                         events_seen=None, clear_waiting=True, schedule_enabled=True)
+    written, expected_rev, clear_flag = _conditionally_written(mock_redis)
+    assert (expected_rev, written.rev, clear_flag) == (3, 4, "1")
+    assert mock_redis.eval.await_args.args[0] == movebank_schedule._RECORD_IF_UNCHANGED
+    mock_redis.pipe.hset.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_an_unsuccessful_outcome_that_lost_the_race_is_dropped_quietly(mock_redis, caplog):
+    mock_redis.eval = AsyncMock(return_value=0)
+    with caplog.at_level(logging.INFO):
+        await record_outcome(INTEGRATION, "b1", previous=_entry(rev=3), outcome=ERROR, now=1000,
+                             events_seen=None, clear_waiting=False, schedule_enabled=True)
+    assert "another run recorded its outcome first" in caplog.text
+    mock_redis.pipe.hset.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", [FETCHED, NOTHING_NEW, NOT_PULLABLE])
+async def test_a_successful_outcome_is_always_stored_and_raises_the_rev(mock_redis, outcome):
+    await record_outcome(INTEGRATION, "b1", previous=_entry(rev=3), outcome=outcome, now=1000,
+                         events_seen=7, clear_waiting=True, schedule_enabled=True)
+    assert _written_entry(mock_redis.pipe).rev == 4
+    mock_redis.eval.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_an_entry_stored_before_rev_existed_reads_as_rev_zero(mock_redis):
+    stored = json.dumps({"due_at": 5.0, "last_success_at": None, "events_seen": 1,
+                         "last_outcome": FETCHED, "empty_streak": 0}).encode()
+    mock_redis.pipe.execute = AsyncMock(return_value=[stored, False])
+    entry, _ = await read_bird(INTEGRATION, "b1")
+    assert entry.rev == 0 and entry.due_at == 5.0
+
+
+@pytest.mark.asyncio
+async def test_read_reread_returns_the_stored_text_or_none(mock_redis):
+    assert await read_reread(INTEGRATION, "b1") is None
+    mock_redis.hget = AsyncMock(return_value=b'{"from": "2026-12-01T00:00:00+00:00"}')
+    assert await read_reread(INTEGRATION, "b1") == '{"from": "2026-12-01T00:00:00+00:00"}'
+    mock_redis.hget.assert_awaited_once_with(movebank_schedule.reread_key(INTEGRATION), "b1")
+
+
+@pytest.mark.asyncio
+async def test_swap_reread_is_one_script_over_the_request_and_the_forced_flag(mock_redis):
+    assert await swap_reread(INTEGRATION, "b1", expected=None, new='{"from": "x"}') is True
+    args = mock_redis.eval.await_args.args
+    assert args[:4] == (movebank_schedule._SWAP_REREAD, 2,
+                        movebank_schedule.reread_key(INTEGRATION), movebank_schedule.forced_key(INTEGRATION))
+    assert args[4:7] == ("b1", "", '{"from": "x"}')
+
+    mock_redis.eval = AsyncMock(return_value=0)
+    assert await swap_reread(INTEGRATION, "b1", expected='{"from": "x"}', new=None) is False
+    assert mock_redis.eval.await_args.args[4:7] == ("b1", '{"from": "x"}', "")
+
+
+@pytest.mark.asyncio
+async def test_reread_storage_and_a_strict_force_raise_on_redis_errors(mock_redis):
+    mock_redis.hget = AsyncMock(side_effect=redis_errors.RedisError("down"))
+    mock_redis.eval = AsyncMock(side_effect=redis_errors.RedisError("down"))
+    mock_redis.pipe.execute = AsyncMock(side_effect=redis_errors.RedisError("down"))
+    with pytest.raises(redis_errors.RedisError):
+        await read_reread(INTEGRATION, "b1")
+    with pytest.raises(redis_errors.RedisError):
+        await swap_reread(INTEGRATION, "b1", expected=None, new="{}")
+    with pytest.raises(redis_errors.RedisError):
+        await force_due(INTEGRATION, ["b1"], raise_errors=True)

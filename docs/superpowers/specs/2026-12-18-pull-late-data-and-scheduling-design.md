@@ -137,6 +137,11 @@ case rather than choosing silently.
  "last_outcome": "<str>"}
 ```
 
+Revised after PR review (2026-12-18): the entry also carries `rev`, which goes
+up with every recorded outcome. A run that did not succeed stores its outcome
+only if `rev` is still the value it read at its start, so of two overlapping
+deliveries a late failure cannot replace the other's success.
+
 Layout refined in the implementation plan (2026-12-18): `waiting_since` is kept
 in a sibling hash written with `HSETNX`, and operator "due now" requests in a
 sibling set, so the study-level action and a running pull never overwrite each
@@ -270,10 +275,17 @@ the pull's coverage floor. Add a small operator action.
 - New executable action "Re-read Movebank Data for Individuals"
   (`action_reread_individuals`), config: `study_id`, `individual_ids`
   (required, at most 50), `start` (date).
-- It writes a re-read request (`{"from": start}`) under its own per-bird state
-  key, not inside `IndividualState`: a running pull saves that whole object
+- It writes a re-read request (`{"from": start}`) under its own per-bird
+  entry, not inside `IndividualState`: a running pull saves that whole object
   minutes after reading it and would overwrite a request written in between.
   It also marks the bird due now. It does no fetching itself.
+- Revised after PR review (2026-12-18): requests live in a hash in the
+  schedule's Redis, `movebank:schedule:reread:{integration_id}`, not in the
+  template's state store, which has no compare-and-set. Every write, by the
+  action or by a running re-read saving progress, is one Redis script that
+  replaces the request only if it is still the one the writer last read, and
+  sets or clears the forced flag in the same step. A request can also carry
+  `window_seconds`, a window size a re-read had to reduce.
 - The next pull for that bird, seeing the request, scans from there with
   `minimum_event_id = 1` for every sensor, each sensor up to its own cursor
   (a sensor whose cursor is at or before `from` is skipped), window by window

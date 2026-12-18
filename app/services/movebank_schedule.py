@@ -2,9 +2,12 @@
 
 One entry per individual says when it is next due; a second hash records since
 when a due bird has been waiting for a pull; a set holds birds an operator forced
-due. The rules (`is_due`, `next_due`, `overdue`) are pure. Every async function
-swallows Redis errors and answers "everything is due", so a Redis outage can
-slow nothing down and never fails or skips a pull.
+due; a third hash holds operator re-read requests. The rules (`is_due`,
+`next_due`, `overdue`) are pure. The schedule functions swallow Redis errors and
+answer "everything is due", so a Redis outage can slow nothing down and never
+fails or skips a pull. The re-read request functions (`read_reread`,
+`swap_reread`) raise instead: an operator must not be told a request was queued
+when it was not.
 """
 import json
 import logging
@@ -32,6 +35,7 @@ class BirdSchedule:
     events_seen: Optional[int] = None
     last_outcome: Optional[str] = None
     empty_streak: int = 0  # consecutive NOTHING_NEW pulls
+    rev: int = 0  # goes up by one with every recorded outcome
 
 
 @dataclass
@@ -51,6 +55,48 @@ def waiting_key(integration_id: str) -> str:
 
 def forced_key(integration_id: str) -> str:
     return f"movebank:schedule:forced:{integration_id}"
+
+
+def reread_key(integration_id: str) -> str:
+    return f"movebank:schedule:reread:{integration_id}"
+
+
+# A run that did not succeed stores its outcome only if the entry is still the
+# one it read when it started. KEYS: schedule hash, waiting hash. ARGV:
+# individual id, the rev the run read (0 for no entry), the new entry, TTL, "1"
+# to clear the waiting mark.
+_RECORD_IF_UNCHANGED = """
+local current = redis.call('HGET', KEYS[1], ARGV[1])
+local rev = 0
+if current then
+  local ok, entry = pcall(cjson.decode, current)
+  if ok and type(entry) == 'table' and type(entry.rev) == 'number' then rev = entry.rev end
+end
+if rev ~= tonumber(ARGV[2]) then return 0 end
+redis.call('HSET', KEYS[1], ARGV[1], ARGV[3])
+redis.call('EXPIRE', KEYS[1], ARGV[4])
+if ARGV[5] == '1' then redis.call('HDEL', KEYS[2], ARGV[1]) end
+return 1
+"""
+
+# Replace or remove a re-read request only if it is still the expected one.
+# KEYS: re-read hash, forced set. ARGV: individual id, the expected stored
+# request ("" for none), the new request ("" to remove it), TTL. Writing a
+# request also forces the bird due; removing it un-forces the bird.
+_SWAP_REREAD = """
+local current = redis.call('HGET', KEYS[1], ARGV[1])
+if (current or '') ~= ARGV[2] then return 0 end
+if ARGV[3] ~= '' then
+  redis.call('HSET', KEYS[1], ARGV[1], ARGV[3])
+  redis.call('EXPIRE', KEYS[1], ARGV[4])
+  redis.call('SADD', KEYS[2], ARGV[1])
+  redis.call('EXPIRE', KEYS[2], ARGV[4])
+else
+  redis.call('HDEL', KEYS[1], ARGV[1])
+  redis.call('SREM', KEYS[2], ARGV[1])
+end
+return 1
+"""
 
 
 _shared_client = None
@@ -85,6 +131,7 @@ def _parse_entry(raw) -> Optional[BirdSchedule]:
             events_seen=_optional(int, entry.events_seen),
             last_outcome=_optional(str, entry.last_outcome),
             empty_streak=int(entry.empty_streak),
+            rev=int(entry.rev),
         )
     except (TypeError, ValueError, OverflowError):
         return None
@@ -200,7 +247,14 @@ async def record_outcome(integration_id: str, individual_id: str, *, previous: O
                          outcome: str, now: float, events_seen: Optional[int],
                          clear_waiting: bool, schedule_enabled: bool) -> None:
     """Store this run's outcome. Never raises: a failure here must not fail a
-    completed pull nor mask the error a failed pull is propagating."""
+    completed pull nor mask the error a failed pull is propagating.
+
+    Two deliveries of the same pull can overlap. A run that fetched (or found
+    nothing new) always stores its outcome. A run that did not succeed stores
+    it only when the entry is still the one it read at its start (`previous`):
+    otherwise another run has recorded since, and writing would replace that
+    run's success time and event count with stale values and make the bird due
+    again at once."""
     try:
         previous = previous or BirdSchedule()
         if outcome == NOTHING_NEW:
@@ -219,9 +273,20 @@ async def record_outcome(integration_id: str, individual_id: str, *, previous: O
             events_seen=events_seen if store_count else previous.events_seen,
             last_outcome=outcome,
             empty_streak=empty_streak,
+            rev=previous.rev + 1,
         )
-        pipe = _client().pipeline(transaction=False)
         key = schedule_key(integration_id)
+        if not succeeded and outcome != NOT_PULLABLE:
+            stored = await _client().eval(
+                _RECORD_IF_UNCHANGED, 2, key, waiting_key(integration_id),
+                individual_id, previous.rev, json.dumps(asdict(entry)), SCHEDULE_TTL_SECONDS,
+                "1" if clear_waiting else "0")
+            if not stored:
+                logger.info(
+                    f"Pull outcome {outcome} for individual {individual_id} not recorded: "
+                    "another run recorded its outcome first.")
+            return
+        pipe = _client().pipeline(transaction=False)
         pipe.hset(key, individual_id, json.dumps(asdict(entry)))
         pipe.expire(key, SCHEDULE_TTL_SECONDS)
         if clear_waiting:
@@ -231,7 +296,9 @@ async def record_outcome(integration_id: str, individual_id: str, *, previous: O
         logger.warning(f"Could not record pull outcome for individual {individual_id}: {exc!r}")
 
 
-async def force_due(integration_id: str, individual_ids: Iterable[str]) -> None:
+async def force_due(integration_id: str, individual_ids: Iterable[str], *, raise_errors: bool = False) -> None:
+    """Force birds due. With `raise_errors`, a Redis failure is raised instead of
+    logged, for a caller that must not report success without it."""
     ids = list(individual_ids)
     if not ids:
         return
@@ -242,6 +309,8 @@ async def force_due(integration_id: str, individual_ids: Iterable[str]) -> None:
         pipe.expire(key, SCHEDULE_TTL_SECONDS)
         await pipe.execute()
     except redis.RedisError as exc:
+        if raise_errors:
+            raise
         logger.warning(f"Could not force birds due in the pull schedule: {exc}")
 
 
@@ -254,3 +323,24 @@ async def clear_forced(integration_id: str, individual_id: str) -> None:
         await pipe.execute()
     except redis.RedisError as exc:
         logger.warning(f"Could not clear forced flag for individual {individual_id}: {exc}")
+
+
+async def read_reread(integration_id: str, individual_id: str) -> Optional[str]:
+    """The stored re-read request for one bird, exactly as stored, or None.
+    Raises on a Redis error."""
+    raw = await _client().hget(reread_key(integration_id), individual_id)
+    return None if raw is None else _text(raw)
+
+
+async def swap_reread(integration_id: str, individual_id: str, *, expected: Optional[str],
+                      new: Optional[str]) -> bool:
+    """Replace the bird's re-read request with `new` (None removes it), but only
+    if the stored request is still `expected` (None for no request). One atomic
+    step, so a pull saving its progress and an operator queuing a new start can
+    never overwrite each other. Writing a request also forces the bird due;
+    removing it un-forces the bird. False when the stored request had changed.
+    Raises on a Redis error."""
+    swapped = await _client().eval(
+        _SWAP_REREAD, 2, reread_key(integration_id), forced_key(integration_id),
+        individual_id, expected or "", new or "", SCHEDULE_TTL_SECONDS)
+    return bool(swapped)

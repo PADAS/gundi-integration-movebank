@@ -355,9 +355,12 @@ def job_not_cancelled(mocker, request):
 
 
 @pytest.fixture
-def mock_state_store(mocker):
-    """In-memory stand-in for the module-level state_manager in handlers."""
+def mock_state_store(mocker, mock_schedule):
+    """In-memory stand-in for the module-level state_manager in handlers. Re-read
+    requests (kept in the pull schedule's Redis, not the state manager) live in
+    the same dict under (integration id, "reread_request", individual id)."""
     store = {}
+    mock_schedule.reread_store = store
 
     async def get_state(integration_id, action_id, source_id="no-source"):
         return store.get((str(integration_id), action_id, source_id), {})
@@ -4432,7 +4435,9 @@ async def test_reread_keeps_earlier_existing_request(
 
     assert result == {"queued": [], "unchanged": ["1"], "unknown_individual_ids": []}
     assert mock_state_store[_reread_key(integration, "1")] == {"from": "2026-11-15T00:00:00+00:00"}
-    assert not mock_schedule.force_due.called
+    # Forced again, and strictly: if forcing failed when the request was first
+    # queued, running the action again repairs it, and a Redis failure is raised.
+    mock_schedule.force_due.assert_awaited_once_with(str(integration.id), ["1"], raise_errors=True)
 
 
 @pytest.mark.asyncio
@@ -5040,3 +5045,63 @@ async def test_reread_action_keeps_a_reduced_window_when_it_moves_the_start_earl
 
     assert mock_state_store[_reread_key(integration, "1")] == {
         "from": "2026-12-01T00:00:00+00:00", "window_seconds": 3600}
+
+
+@pytest.mark.asyncio
+async def test_reread_action_fails_when_the_request_cannot_be_stored(
+        integration, mock_auth_config, reread_listing, mock_state_store, mock_schedule
+):
+    from app.actions.handlers import action_reread_individuals
+    mock_schedule.swap_reread.side_effect = ConnectionError("redis down")
+
+    with pytest.raises(ConnectionError):
+        await action_reread_individuals(integration=integration, action_config=_reread_config())
+
+
+@pytest.mark.asyncio
+async def test_reread_action_retries_when_the_request_changes_under_it(
+        integration, mock_auth_config, reread_listing, mock_state_store, mock_schedule
+):
+    from app.actions.handlers import action_reread_individuals
+    real_swap = mock_schedule.swap_reread.side_effect
+    attempts = []
+
+    async def _a_pull_saves_progress_first(integration_id, individual_id, *, expected, new):
+        attempts.append(expected)
+        if len(attempts) == 1:
+            # A running re-read stores its progress between this action's read and its write.
+            mock_state_store[_reread_key(integration, "1")] = {"from": "2026-12-08T00:00:00+00:00"}
+        return await real_swap(integration_id, individual_id, expected=expected, new=new)
+    mock_schedule.swap_reread.side_effect = _a_pull_saves_progress_first
+
+    result = await action_reread_individuals(integration=integration, action_config=_reread_config())
+
+    assert len(attempts) == 2
+    assert result["queued"] == ["1"]
+    assert mock_state_store[_reread_key(integration, "1")] == {"from": "2026-12-01T00:00:00+00:00"}
+
+
+@pytest.mark.asyncio
+async def test_reread_cuts_off_a_fetch_at_the_time_budget_and_halves_the_window(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    # A fetch that never returns: the run must stop it at its own deadline, send
+    # nothing, and leave a smaller window for the next run.
+    mocker.patch("app.actions.handlers.settings.MAX_ACTION_EXECUTION_TIME", 0.2)
+    _seed_reread(mock_state_store, integration)
+
+    async def _never_returns(**kwargs):
+        await asyncio.sleep(30)
+        yield {}
+    mock_movebank_client.get_individual_events_by_time = _never_returns
+    mock_send = mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    result = await asyncio.wait_for(
+        action_pull_events_for_individual(integration=integration, action_config=_sub_action_config()), timeout=5)
+
+    assert result == {"reread": "in_progress", "observations_sent": 0}
+    assert not mock_send.called
+    assert mock_state_store[(str(integration.id), "reread_request", "111")] == {
+        "from": "2026-12-01T00:00:00+00:00", "window_seconds": 216000.0}
+    # Nothing was sent, so the bird keeps its waiting mark and can show as overdue.
+    assert _recorded(mock_schedule) == ("reread_in_progress", False, None)
