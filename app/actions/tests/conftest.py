@@ -18,9 +18,10 @@ def mock_connection_slot(mocker):
     """Stub the Redis-backed connection semaphore so handler tests don't need a
     live Redis. Tests that care about slot acquisition re-patch it explicitly."""
     @asynccontextmanager
-    async def _noop_slot(username, *, ttl_seconds=600):
+    async def _noop_slot(username, **kwargs):
         yield
 
+    mocker.patch("app.actions.handlers.wait_for_movebank_slot", side_effect=_noop_slot, create=True)
     return mocker.patch("app.actions.handlers.movebank_slot", side_effect=_noop_slot)
 
 

@@ -4,6 +4,11 @@ from app.settings.base import env
 # Movebank connection budget, shared across all integrations using the same
 # Movebank username (Movebank documents ~31 simultaneous connections per user).
 MOVEBANK_MAX_CONNECTIONS = env.int("MOVEBANK_MAX_CONNECTIONS", 25)
+# Ceiling for per-bird pulls, below MOVEBANK_MAX_CONNECTIONS so study listings
+# (which use the full budget) always have headroom.
+MOVEBANK_PULL_MAX_CONNECTIONS = env.int("MOVEBANK_PULL_MAX_CONNECTIONS", 20)
+# How long a study-level listing waits for a free connection slot before giving up.
+STUDY_LISTING_SLOT_WAIT_SECONDS = env.int("STUDY_LISTING_SLOT_WAIT_SECONDS", 45)
 # How long a study's attribute list is cached in Redis. This list is study
 # configuration (which fields the study advertises for a sensor type), so it
 # changes only when a study owner reconfigures. Caching it shared-per-study
