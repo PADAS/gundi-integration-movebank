@@ -69,10 +69,24 @@ def _text(value) -> str:
     return value.decode("utf-8") if isinstance(value, bytes) else str(value)
 
 
+def _optional(convert, value):
+    return None if value is None else convert(value)
+
+
 def _parse_entry(raw) -> Optional[BirdSchedule]:
+    """A stored entry, or None ("no entry", so due) when it is not JSON, has
+    unknown keys, or a field does not convert to its numeric type."""
     try:
-        return BirdSchedule(**json.loads(_text(raw)))
-    except (TypeError, ValueError):
+        data = json.loads(_text(raw))
+        entry = BirdSchedule(**data)
+        return BirdSchedule(
+            due_at=float(entry.due_at),
+            last_success_at=_optional(float, entry.last_success_at),
+            events_seen=_optional(int, entry.events_seen),
+            last_outcome=_optional(str, entry.last_outcome),
+            empty_streak=int(entry.empty_streak),
+        )
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -91,7 +105,9 @@ def next_due(outcome: str, *, now: float, schedule_enabled: bool, empty_streak: 
     """When a bird is next due. `empty_streak` counts the pull just made."""
     jitter = 1 - 0.2 * rng()
     if outcome == FETCHED:
-        return now + settings.PULL_RECHECK_INTERVAL_SECONDS * jitter if schedule_enabled else now
+        if not schedule_enabled:
+            return now
+        return now + min(settings.PULL_RECHECK_INTERVAL_SECONDS, settings.PULL_SAFETY_INTERVAL_SECONDS) * jitter
     if outcome == NOTHING_NEW:
         if not schedule_enabled:
             return now + LEGACY_QUIET_SECONDS
@@ -173,25 +189,37 @@ async def mark_waiting(integration_id: str, individual_ids: Iterable[str], now: 
         logger.warning(f"Could not record waiting birds in the pull schedule: {exc}")
 
 
+async def clear_waiting(integration_id: str, individual_id: str) -> None:
+    try:
+        await _client().hdel(waiting_key(integration_id), individual_id)
+    except redis.RedisError as exc:
+        logger.warning(f"Could not clear the waiting mark for individual {individual_id}: {exc}")
+
+
 async def record_outcome(integration_id: str, individual_id: str, *, previous: Optional[BirdSchedule],
                          outcome: str, now: float, events_seen: Optional[int],
                          clear_waiting: bool, schedule_enabled: bool) -> None:
-    previous = previous or BirdSchedule()
-    if outcome == NOTHING_NEW:
-        empty_streak = previous.empty_streak + 1
-    elif outcome == FETCHED:
-        empty_streak = 0
-    else:
-        empty_streak = previous.empty_streak
-    succeeded = outcome in (FETCHED, NOTHING_NEW)
-    entry = BirdSchedule(
-        due_at=next_due(outcome, now=now, schedule_enabled=schedule_enabled, empty_streak=empty_streak),
-        last_success_at=now if succeeded else previous.last_success_at,
-        events_seen=events_seen if succeeded and events_seen is not None else previous.events_seen,
-        last_outcome=outcome,
-        empty_streak=empty_streak,
-    )
+    """Store this run's outcome. Never raises: a failure here must not fail a
+    completed pull nor mask the error a failed pull is propagating."""
     try:
+        previous = previous or BirdSchedule()
+        if outcome == NOTHING_NEW:
+            empty_streak = previous.empty_streak + 1
+        elif outcome == FETCHED:
+            empty_streak = 0
+        else:
+            empty_streak = previous.empty_streak
+        succeeded = outcome in (FETCHED, NOTHING_NEW)
+        # NOT_PULLABLE also keeps the listing count, so an unchanged count does
+        # not read as "changed" (and due) on every tick.
+        store_count = (succeeded or outcome == NOT_PULLABLE) and events_seen is not None
+        entry = BirdSchedule(
+            due_at=next_due(outcome, now=now, schedule_enabled=schedule_enabled, empty_streak=empty_streak),
+            last_success_at=now if succeeded else previous.last_success_at,
+            events_seen=events_seen if store_count else previous.events_seen,
+            last_outcome=outcome,
+            empty_streak=empty_streak,
+        )
         pipe = _client().pipeline(transaction=False)
         key = schedule_key(integration_id)
         pipe.hset(key, individual_id, json.dumps(asdict(entry)))
@@ -199,8 +227,8 @@ async def record_outcome(integration_id: str, individual_id: str, *, previous: O
         if clear_waiting:
             pipe.hdel(waiting_key(integration_id), individual_id)
         await pipe.execute()
-    except redis.RedisError as exc:
-        logger.warning(f"Could not record pull outcome for individual {individual_id}: {exc}")
+    except Exception as exc:
+        logger.warning(f"Could not record pull outcome for individual {individual_id}: {exc!r}")
 
 
 async def force_due(integration_id: str, individual_ids: Iterable[str]) -> None:

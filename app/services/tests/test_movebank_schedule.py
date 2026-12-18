@@ -10,7 +10,7 @@ from app.services import movebank_schedule
 from app.services.movebank_schedule import (
     ERROR, FETCHED, NO_SLOT, NOT_PULLABLE, NOTHING_NEW, RATE_LIMITED, REREAD, TIME_BUDGET,
     BirdSchedule, ScheduleSnapshot,
-    clear_forced, force_due, is_due, mark_waiting, next_due, overdue,
+    clear_forced, clear_waiting, force_due, is_due, mark_waiting, next_due, overdue,
     read_bird, read_schedule, record_outcome,
 )
 
@@ -223,3 +223,79 @@ def test_overdue_only_lists_birds_in_listing_and_over_threshold():
     )
     result = overdue(snap, listed_ids=["a", "b", "c", "d"], now=now, threshold_hours=3)
     assert result == [("a", 5.0, NO_SLOT), ("b", 4.0, None), ("c", 3.0, None)]
+
+
+# ------------------------------------------------- final-review fixes (A4, B1, B2, C3)
+
+@pytest.mark.asyncio
+async def test_not_pullable_stores_the_listing_count_so_it_is_not_due_every_tick(mock_redis):
+    pipe = mock_redis.pipe
+    await record_outcome(INTEGRATION, "b1", previous=None, outcome=NOT_PULLABLE, now=1000,
+                         events_seen=12, clear_waiting=True, schedule_enabled=True)
+    written = _written_entry(pipe)
+    assert written.events_seen == 12
+    assert written.due_at == 1000 + 3600
+    assert not is_due(written, now=1000 + 60, number_of_events=12, forced=False, schedule_enabled=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field, value", [
+    ("due_at", "soon"), ("last_success_at", "yesterday"), ("events_seen", "many"),
+    ("empty_streak", "x"), ("due_at", None), ("empty_streak", None), ("events_seen", [1]),
+])
+async def test_entry_with_a_non_numeric_field_reads_as_no_entry(mock_redis, field, value):
+    raw = {"due_at": 10.0, "last_success_at": 5.0, "events_seen": 3, "last_outcome": FETCHED, "empty_streak": 0}
+    raw[field] = value
+    stored = json.dumps(raw).encode()
+    mock_redis.pipe.execute = AsyncMock(return_value=[stored, False])
+    entry, forced = await read_bird(INTEGRATION, "b1")
+    assert entry is None
+    assert is_due(entry, now=1, number_of_events=3, forced=forced, schedule_enabled=True)
+    mock_redis.pipe.execute = AsyncMock(return_value=[{b"b1": stored}, {}, set()])
+    snap = await read_schedule(INTEGRATION)
+    assert snap.entries == {}
+
+
+@pytest.mark.asyncio
+async def test_entry_with_numeric_strings_is_coerced(mock_redis):
+    stored = json.dumps({"due_at": "10", "last_success_at": None, "events_seen": "3",
+                         "last_outcome": FETCHED, "empty_streak": "2"}).encode()
+    mock_redis.pipe.execute = AsyncMock(return_value=[stored, False])
+    entry, _ = await read_bird(INTEGRATION, "b1")
+    assert entry == _entry(due_at=10.0, events_seen=3, last_outcome=FETCHED, empty_streak=2)
+
+
+@pytest.mark.asyncio
+async def test_record_outcome_never_raises(mock_redis, caplog):
+    mock_redis.pipe.execute = AsyncMock(side_effect=RuntimeError("not a redis error"))
+    with caplog.at_level(logging.WARNING):
+        await record_outcome(INTEGRATION, "b1", previous=None, outcome=FETCHED, now=1,
+                             events_seen=1, clear_waiting=True, schedule_enabled=True)
+    assert any(r.levelno == logging.WARNING and "b1" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_record_outcome_never_raises_on_a_bad_previous_entry(mock_redis, caplog):
+    bad_previous = _entry(empty_streak="oops")
+    with caplog.at_level(logging.WARNING):
+        await record_outcome(INTEGRATION, "b1", previous=bad_previous, outcome=NOTHING_NEW, now=1,
+                             events_seen=1, clear_waiting=True, schedule_enabled=True)
+    assert any(r.levelno == logging.WARNING for r in caplog.records)
+
+
+def test_fetched_recheck_is_clamped_to_the_safety_interval(mocker):
+    mocker.patch.object(settings, "PULL_RECHECK_INTERVAL_SECONDS", 7200)
+    mocker.patch.object(settings, "PULL_SAFETY_INTERVAL_SECONDS", 3600)
+    assert next_due(FETCHED, now=1000, schedule_enabled=True, rng=lambda: 0.0) == 4600
+    assert next_due(NOTHING_NEW, now=1000, schedule_enabled=True, empty_streak=1, rng=lambda: 0.0) == 4600
+
+
+@pytest.mark.asyncio
+async def test_clear_waiting_removes_the_mark_and_swallows_redis_errors(mock_redis, caplog):
+    mock_redis.hdel = AsyncMock(return_value=1)
+    await clear_waiting(INTEGRATION, "b1")
+    mock_redis.hdel.assert_awaited_once_with(movebank_schedule.waiting_key(INTEGRATION), "b1")
+    mock_redis.hdel = AsyncMock(side_effect=redis_errors.RedisError("down"))
+    with caplog.at_level(logging.WARNING):
+        await clear_waiting(INTEGRATION, "b1")
+    assert any(r.levelno == logging.WARNING for r in caplog.records)
