@@ -33,7 +33,7 @@ from app.actions.configurations import (
 )
 from app.actions import reference_data
 from app.actions.transform import _ensure_utc, build_observation, chunks
-from app.services import reference_cache
+from app.services import movebank_schedule, reference_cache
 from app.services.action_scheduler import crontab_schedule, trigger_action
 from app.services.activity_logger import activity_logger
 from app.services.errors import IntegrationRateLimitError
@@ -52,10 +52,8 @@ HIGH_FREQUENCY_INDIVIDUAL_THRESHOLD = 5000  # events; above this, shrink the fet
 # fetched in a window is sent so its cursors can advance consistently.
 MAXIMUM_RECORDS_PER_INDIVIDUAL = 2000
 DEFAULT_BATCH_WINDOW = timedelta(days=5)
-QUIET_PERIOD_SECONDS = 3600  # skip an individual for this long after an empty window
 
 CURSOR_STATE_ACTION_ID = "pull_events_for_individual"
-QUIET_STATE_ACTION_ID = "pull_events_for_individual_quiet"
 
 BACKFILL_ACTION_ID = "backfill_events_for_individual"
 BACKFILL_WATERMARK_ACTION_ID = "backfill_watermark"
@@ -433,283 +431,323 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
     integration_id = str(integration.id)
     log_reference = f"study:{action_config.study_id},individual:{ind.id},local_identifier:{ind.local_identifier}"
 
-    if await state_manager.get_state(integration_id, QUIET_STATE_ACTION_ID, source_id=ind.id):
-        logger.info(f"Skipping individual {log_reference} for quiet period.")
-        return {"skipped": "quiet_period"}
+    # The per-bird schedule says whether this bird is due. A Redis failure reads
+    # as "no entry" (due), so the schedule can never skip a pull.
+    entry, forced = await movebank_schedule.read_bird(integration_id, ind.id)
+    events_at_trigger = action_config.number_of_events_at_trigger
+    if entry is not None and not movebank_schedule.is_due(
+            entry, now=time.time(), number_of_events=events_at_trigger,
+            forced=forced, schedule_enabled=settings.PULL_SCHEDULE_ENABLED):
+        logger.info(f"Skipping individual {log_reference}: not due yet.")
+        return {"skipped": "not_due"}
 
-    if ind.timestamp_start is None:
-        logger.info(f"Skip Movebank {log_reference} for no timestamp_start.")
-        return {"skipped": "no_timestamp_start"}
+    recorded = False
 
-    now = datetime.now(tz=timezone.utc)
-    # Fetch up to NOW, NOT the individual's timestamp_end. Movebank's per-individual
-    # timestamp_end is derived study metadata that often lags the live event
-    # stream, so capping here froze collection once a cursor caught up to a stale
-    # value ("no new data" forever). The per-sensor cursor + event-id filter dedup,
-    # and the empty-window quiet flag idles genuinely dormant individuals.
-    highest_date = now
+    async def finish(result, outcome, *, clear_waiting, events_seen=None):
+        """Record this run's one schedule outcome, then hand back the result.
+        Schedule times are epoch seconds."""
+        nonlocal recorded
+        recorded = True
+        await movebank_schedule.record_outcome(
+            integration_id, ind.id, previous=entry, outcome=outcome, now=time.time(),
+            events_seen=events_seen, clear_waiting=clear_waiting,
+            schedule_enabled=settings.PULL_SCHEDULE_ENABLED,
+        )
+        return result
 
-    sensor_type_ids = _supported_sensor_type_ids(ind)
-    if not sensor_type_ids:
-        logger.info(f"Skip Movebank {log_reference} — no supported sensor types in '{ind.sensor_type_ids}'.")
-        return {"skipped": "no_supported_sensors"}
-
-    saved_state = await state_manager.get_state(integration_id, CURSOR_STATE_ACTION_ID, source_id=ind.id)
+    # Every exit below records exactly one outcome; an unexpected error records
+    # ERROR and propagates. Cancellation (BaseException) records nothing.
     try:
-        individual_state = IndividualState.parse_obj(saved_state) if saved_state else None
-    except pydantic.ValidationError:
-        logger.exception(f"Failed parsing saved state for {log_reference}; starting fresh.")
-        individual_state = None
-    was_fresh = individual_state is None
-    if individual_state is None:
-        individual_state = IndividualState(
-            individual_id=ind.id, study_id=action_config.study_id, local_identifier=ind.local_identifier
-        )
+        if ind.timestamp_start is None:
+            logger.info(f"Skip Movebank {log_reference} for no timestamp_start.")
+            return await finish({"skipped": "no_timestamp_start"}, movebank_schedule.NOT_PULLABLE, clear_waiting=True)
 
-    # Build per-sensor cursors from state; new sensors start at the lookback
-    # window measured from NOW (not timestamp_end, which can be stale) so a fresh
-    # individual's first run stays bounded to the recent window — history is the
-    # backfill's job.
-    default_start = now - timedelta(hours=action_config.maximum_lookback_hours)
-    if was_fresh:
-        # First-ever cursor for this individual: record the oldest point the pull
-        # will cover, so a later backfill knows where to stop (fills [start, this)).
-        individual_state.coverage_start = default_start
-    sensor_type_timestamps = {}
-    minimum_event_ids = {}
-    for sensor_type_id in sensor_type_ids:
-        sensor_state = individual_state.get_sensor_state(sensor_type_id)
-        sensor_type_timestamps[sensor_type_id] = sensor_state.latest_timestamp or default_start
-        minimum_event_ids[sensor_type_id] = (sensor_state.highest_event_id or 0) + 1
+        now = datetime.now(tz=timezone.utc)
+        # Fetch up to NOW, NOT the individual's timestamp_end. Movebank's per-individual
+        # timestamp_end is derived study metadata that often lags the live event
+        # stream, so capping here froze collection once a cursor caught up to a stale
+        # value ("no new data" forever). The per-sensor cursor + event-id filter dedup,
+        # and the per-bird schedule idles genuinely dormant individuals.
+        highest_date = now
 
-    earliest_start = min(sensor_type_timestamps.values())
-    if earliest_start >= now:
-        # Cursor has reached the present — nothing to fetch. (Idle individuals
-        # whose cursor is behind `now` are handled by the empty-window quiet
-        # flag below, not by the stale timestamp_end metadata.)
-        logger.info(f"Skip Movebank {log_reference} for no new data.")
-        return {"skipped": "no_new_data"}
+        sensor_type_ids = _supported_sensor_type_ids(ind)
+        if not sensor_type_ids:
+            logger.info(f"Skip Movebank {log_reference} — no supported sensor types in '{ind.sensor_type_ids}'.")
+            return await finish({"skipped": "no_supported_sensors"}, movebank_schedule.NOT_PULLABLE, clear_waiting=True)
 
-    # Size the fetch window by event density (shared with backfill via
-    # _compute_batch_window): high-frequency individuals get a window that
-    # should hold roughly HIGH_FREQUENCY_INDIVIDUAL_THRESHOLD events, assuming
-    # an even distribution over the individual's active range. Size against `now`,
-    # not timestamp_end: a stale timestamp_end would shrink the span and produce
-    # needlessly small windows (extra Movebank calls) for high-frequency tags.
-    total_seconds = (now - ind.timestamp_start).total_seconds()
-    batch_window_size = _compute_batch_window(ind.number_of_events, total_seconds)
-    events_per_hour = (ind.number_of_events or 0) / max(total_seconds / 3600, 1)
-    if individual_state.window_seconds:
-        # A previous run found the density-based window too dense to send; keep
-        # the smaller size it settled on.
-        batch_window_size = min(batch_window_size, timedelta(seconds=individual_state.window_seconds))
-    min_window = timedelta(seconds=settings.MIN_BACKFILL_WINDOW_SECONDS)
-
-    logger.info(
-        f"For individual {ind.id} ({ind.nick_name}), using a window size of {batch_window_size} "
-        f"({ind.number_of_events} events on record)."
-    )
-
-    device_name = _display_name(ind)
-    auth_config = client.get_auth_config(integration)
-    total_observations_sent = 0
-    current_window_start = earliest_start
-    if individual_state.scan_from and earliest_start < individual_state.scan_from <= highest_date:
-        # A previous run ran out of time in an empty stretch: resume after it.
-        current_window_start = individual_state.scan_from
-    else:
-        individual_state.scan_from = None
-    saved_scan_from = individual_state.scan_from
-    # Only a stretch scanned by an EARLIER run is skipped; within this run each
-    # window still queries from the sensor cursors (keeping the accessory settling
-    # re-read on every window, GPS on the first), as before.
-    resume_from = individual_state.scan_from
-    # GPS re-reads its settling margin on the first query of a run only: later
-    # (often empty, small) windows query from the cursor, so a dormant dense tag
-    # does not re-download the margin on every window.
-    gps_id = MovebankClient.MOVEBANK_SENSOR_TYPE_LABEL_TO_ID["gps"]
-    gps_margin_read = False
-
-    async def save_cursor_state():
-        nonlocal saved_scan_from
-        _pin_unset_sensor_cursors(individual_state, sensor_type_ids, sensor_type_timestamps, minimum_event_ids)
-        await state_manager.set_state(
-            integration_id,
-            CURSOR_STATE_ACTION_ID,
-            json.loads(individual_state.json()),
-            source_id=ind.id,
-        )
-        saved_scan_from = individual_state.scan_from
-
-    # Stop taking new windows well before the runner's hard limit: a window is
-    # fetched and sent as a whole, so it must have time to finish once started.
-    deadline = time.monotonic() + 0.5 * settings.MAX_ACTION_EXECUTION_TIME
-
-    mb_client = client.MovebankClient(
-        base_url=integration.base_url,
-        username=auth_config.username,
-        password=auth_config.password.get_secret_value(),
-    )
-    async with mb_client as mb:
-        while (current_window_start <= highest_date
-               and total_observations_sent < MAXIMUM_RECORDS_PER_INDIVIDUAL
-               and time.monotonic() < deadline):
-            end_at = min(highest_date, current_window_start + batch_window_size)
-
-            # One request per sensor type, each from its own cursor.
-            # _advance_watermarks regroups the combined events by each event's
-            # own sensor_type_id field; since every request here already filters
-            # to a single sensor_type_id, Movebank reliably echoes that same id
-            # back on every event it returns.
-            events = []
-            sensor_event_counts = {}  # per-sensor counts for logging + the fetched-any check
-            window_interrupted = False
-            window_started_at = now = None
-            for sensor_type_id in sensor_type_ids:
-                now = time.monotonic()
-                if window_started_at is None:
-                    window_started_at = now
-                if now >= deadline:
-                    window_interrupted = True
-                    break
-                sensor_start = sensor_type_timestamps[sensor_type_id]
-                if sensor_start > end_at:
-                    continue  # this sensor is already past the window
-                if sensor_type_id == gps_id and gps_margin_read:
-                    query_start = sensor_start
-                else:
-                    query_start = _query_start_for_sensor(
-                        sensor_type_id, sensor_start, minimum_event_ids[sensor_type_id], events_per_hour)
-                    if sensor_type_id == gps_id:
-                        gps_margin_read = True
-                if resume_from and query_start == sensor_start:
-                    # A sensor that re-reads a settling margin keeps its full query,
-                    # so late records below the resume point are still fetched
-                    # before its event-id cursor moves past them.
-                    query_start = max(query_start, resume_from)
-                count = 0
-                try:
-                    async with movebank_slot(auth_config.username):
-                        async for event in mb.get_individual_events_by_time(
-                            study_id=action_config.study_id,
-                            individual_id=ind.id,
-                            timestamp_start=query_start,
-                            timestamp_end=end_at,
-                            sensor_type_ids=[sensor_type_id],
-                            minimum_event_id=minimum_event_ids[sensor_type_id],
-                        ):
-                            events.append(event)  # single combined list; no per-sensor copy
-                            count += 1
-                except NoConnectionSlot:
-                    # Budget exhausted (e.g. a backfill is saturating it). Prior
-                    # windows already persisted their cursors, so skip cleanly and
-                    # resume from the saved cursor on the next scheduled tick —
-                    # rather than raising a noisy action failure. This window's
-                    # partial fetch is discarded (not yet sent) and re-fetched next
-                    # tick; the event-id filter dedups.
-                    logger.info(
-                        f"Skipping {log_reference}: Movebank connection budget exhausted; "
-                        "resuming from the saved cursor on the next tick."
-                    )
-                    if individual_state.scan_from != saved_scan_from:
-                        await save_cursor_state()  # keep this run's empty-stretch progress
-                    return {"skipped": "no_connection_slot", "observations_sent": total_observations_sent}
-                sensor_event_counts[sensor_type_id] = count
-
-            if window_interrupted:
-                # Out of time mid-window: nothing from it was sent, so drop the
-                # partial fetch and resume from the saved cursor next tick.
-                if (sensor_event_counts and batch_window_size > min_window
-                        and _window_fetch_outran_budget(window_started_at, 0.5 * settings.MAX_ACTION_EXECUTION_TIME, now=now)):
-                    # The fetch itself was too slow for the budget: retry a
-                    # smaller window next time so a repeat can still make progress.
-                    batch_window_size = max(min_window, batch_window_size / 2)
-                    individual_state.window_seconds = batch_window_size.total_seconds()
-                    await save_cursor_state()
-                logger.info(f"Stopping {log_reference}: time budget used; resuming from the saved cursor.")
-                break
-
-            if not sensor_event_counts:
-                # Every sensor was already past this window: advance without
-                # touching the quiet flag or the saved cursor (v1 behavior).
-                current_window_start = current_window_start + batch_window_size
-                continue
-
-            observations = [
-                obs for event in events
-                if (obs := build_observation(
-                    event=event, device_name=device_name, subject_type=action_config.subject_type
-                )) is not None
-            ]
-
-            # Overflow guard (as in the backfill): a window too dense to send in
-            # one run is discarded, shrunk, and re-fetched; the cursor stays put.
-            if len(observations) > settings.MAX_RECORDS_PER_PULL_WINDOW and batch_window_size > min_window:
-                shrunk = (batch_window_size.total_seconds()
-                          * settings.MAX_RECORDS_PER_PULL_WINDOW / len(observations)
-                          * settings.BACKFILL_WINDOW_SHRINK_SAFETY)
-                batch_window_size = max(min_window, timedelta(seconds=shrunk))
-                individual_state.window_seconds = batch_window_size.total_seconds()
-                await save_cursor_state()
-                logger.info(
-                    f"Window for {log_reference} over cap ({len(observations)} > "
-                    f"{settings.MAX_RECORDS_PER_PULL_WINDOW}); shrunk to {batch_window_size.total_seconds():.0f}s, retrying"
-                )
-                continue
-            if len(observations) > settings.MAX_RECORDS_PER_PULL_WINDOW:
-                logger.warning(
-                    f"Window for {log_reference} at floor ({settings.MIN_BACKFILL_WINDOW_SECONDS}s) still over cap "
-                    f"({len(observations)} observations); sending anyway"
-                )
-
-            for batch in chunks(observations, settings.OBSERVATIONS_BATCH_SIZE):
-                await send_observations_to_gundi(observations=batch, integration_id=integration_id)
-
-            # Advance per-sensor cursors from what actually came back.
-            _advance_watermarks(individual_state, events, sensor_type_ids, sensor_type_timestamps, minimum_event_ids)
-
-            logger.info(
-                f"Processed Movebank data for {log_reference}: {len(observations)} observations, "
-                f"events by sensor: {sensor_event_counts}"
+        saved_state = await state_manager.get_state(integration_id, CURSOR_STATE_ACTION_ID, source_id=ind.id)
+        try:
+            individual_state = IndividualState.parse_obj(saved_state) if saved_state else None
+        except pydantic.ValidationError:
+            logger.exception(f"Failed parsing saved state for {log_reference}; starting fresh.")
+            individual_state = None
+        was_fresh = individual_state is None
+        if individual_state is None:
+            individual_state = IndividualState(
+                individual_id=ind.id, study_id=action_config.study_id, local_identifier=ind.local_identifier
             )
 
-            if events:
-                # Persist cursors whenever events were processed — sends happened
-                # above, and even if the transform dropped every record, advancing
-                # keeps unusable events from being refetched on the next run.
-                individual_state.scan_from = None
-                resume_from = None
-                await state_manager.set_state(
-                    integration_id,
-                    CURSOR_STATE_ACTION_ID,
-                    json.loads(individual_state.json()),
-                    source_id=ind.id,
-                )
-                saved_scan_from = None
-            else:
-                # Remember how far the empty stretch has been scanned, in case
-                # the run stops before reaching the present.
-                individual_state.scan_from = current_window_start + batch_window_size
-                if end_at >= highest_date:
-                    # Nothing up to the present: back off from this individual for a while.
-                    await state_manager.set_state(
-                        integration_id,
-                        QUIET_STATE_ACTION_ID,
-                        {"quiet": True},
-                        source_id=ind.id,
-                        expire=QUIET_PERIOD_SECONDS,
+        # Build per-sensor cursors from state; new sensors start at the lookback
+        # window measured from NOW (not timestamp_end, which can be stale) so a fresh
+        # individual's first run stays bounded to the recent window — history is the
+        # backfill's job.
+        default_start = now - timedelta(hours=action_config.maximum_lookback_hours)
+        if was_fresh:
+            # First-ever cursor for this individual: record the oldest point the pull
+            # will cover, so a later backfill knows where to stop (fills [start, this)).
+            individual_state.coverage_start = default_start
+        sensor_type_timestamps = {}
+        minimum_event_ids = {}
+        for sensor_type_id in sensor_type_ids:
+            sensor_state = individual_state.get_sensor_state(sensor_type_id)
+            sensor_type_timestamps[sensor_type_id] = sensor_state.latest_timestamp or default_start
+            minimum_event_ids[sensor_type_id] = (sensor_state.highest_event_id or 0) + 1
+
+        earliest_start = min(sensor_type_timestamps.values())
+        if earliest_start >= now:
+            # Cursor has reached the present — nothing to fetch. (Idle individuals
+            # whose cursor is behind `now` are spaced out by the per-bird schedule,
+            # not by the stale timestamp_end metadata.)
+            logger.info(f"Skip Movebank {log_reference} for no new data.")
+            return await finish({"skipped": "no_new_data"}, movebank_schedule.NOTHING_NEW,
+                                clear_waiting=True, events_seen=events_at_trigger)
+
+        # Size the fetch window by event density (shared with backfill via
+        # _compute_batch_window): high-frequency individuals get a window that
+        # should hold roughly HIGH_FREQUENCY_INDIVIDUAL_THRESHOLD events, assuming
+        # an even distribution over the individual's active range. Size against `now`,
+        # not timestamp_end: a stale timestamp_end would shrink the span and produce
+        # needlessly small windows (extra Movebank calls) for high-frequency tags.
+        total_seconds = (now - ind.timestamp_start).total_seconds()
+        batch_window_size = _compute_batch_window(ind.number_of_events, total_seconds)
+        events_per_hour = (ind.number_of_events or 0) / max(total_seconds / 3600, 1)
+        if individual_state.window_seconds:
+            # A previous run found the density-based window too dense to send; keep
+            # the smaller size it settled on.
+            batch_window_size = min(batch_window_size, timedelta(seconds=individual_state.window_seconds))
+        min_window = timedelta(seconds=settings.MIN_BACKFILL_WINDOW_SECONDS)
+
+        logger.info(
+            f"For individual {ind.id} ({ind.nick_name}), using a window size of {batch_window_size} "
+            f"({ind.number_of_events} events on record)."
+        )
+
+        device_name = _display_name(ind)
+        auth_config = client.get_auth_config(integration)
+        total_observations_sent = 0
+        current_window_start = earliest_start
+        if individual_state.scan_from and earliest_start < individual_state.scan_from <= highest_date:
+            # A previous run ran out of time in an empty stretch: resume after it.
+            current_window_start = individual_state.scan_from
+        else:
+            individual_state.scan_from = None
+        saved_scan_from = individual_state.scan_from
+        # Only a stretch scanned by an EARLIER run is skipped; within this run each
+        # window still queries from the sensor cursors (keeping the accessory settling
+        # re-read on every window, GPS on the first), as before.
+        resume_from = individual_state.scan_from
+        # GPS re-reads its settling margin on the first query of a run only: later
+        # (often empty, small) windows query from the cursor, so a dormant dense tag
+        # does not re-download the margin on every window.
+        gps_id = MovebankClient.MOVEBANK_SENSOR_TYPE_LABEL_TO_ID["gps"]
+        gps_margin_read = False
+        fetched_any = False  # a window this run returned events and was sent
+
+        async def save_cursor_state():
+            nonlocal saved_scan_from
+            _pin_unset_sensor_cursors(individual_state, sensor_type_ids, sensor_type_timestamps, minimum_event_ids)
+            await state_manager.set_state(
+                integration_id,
+                CURSOR_STATE_ACTION_ID,
+                json.loads(individual_state.json()),
+                source_id=ind.id,
+            )
+            saved_scan_from = individual_state.scan_from
+
+        # Stop taking new windows well before the runner's hard limit: a window is
+        # fetched and sent as a whole, so it must have time to finish once started.
+        deadline = time.monotonic() + 0.5 * settings.MAX_ACTION_EXECUTION_TIME
+
+        mb_client = client.MovebankClient(
+            base_url=integration.base_url,
+            username=auth_config.username,
+            password=auth_config.password.get_secret_value(),
+        )
+        async with mb_client as mb:
+            while (current_window_start <= highest_date
+                   and total_observations_sent < MAXIMUM_RECORDS_PER_INDIVIDUAL
+                   and time.monotonic() < deadline):
+                end_at = min(highest_date, current_window_start + batch_window_size)
+
+                # One request per sensor type, each from its own cursor.
+                # _advance_watermarks regroups the combined events by each event's
+                # own sensor_type_id field; since every request here already filters
+                # to a single sensor_type_id, Movebank reliably echoes that same id
+                # back on every event it returns.
+                events = []
+                sensor_event_counts = {}  # per-sensor counts for logging + the fetched-any check
+                window_interrupted = False
+                window_started_at = now = None
+                for sensor_type_id in sensor_type_ids:
+                    now = time.monotonic()
+                    if window_started_at is None:
+                        window_started_at = now
+                    if now >= deadline:
+                        window_interrupted = True
+                        break
+                    sensor_start = sensor_type_timestamps[sensor_type_id]
+                    if sensor_start > end_at:
+                        continue  # this sensor is already past the window
+                    if sensor_type_id == gps_id and gps_margin_read:
+                        query_start = sensor_start
+                    else:
+                        query_start = _query_start_for_sensor(
+                            sensor_type_id, sensor_start, minimum_event_ids[sensor_type_id], events_per_hour)
+                        if sensor_type_id == gps_id:
+                            gps_margin_read = True
+                    if resume_from and query_start == sensor_start:
+                        # A sensor that re-reads a settling margin keeps its full query,
+                        # so late records below the resume point are still fetched
+                        # before its event-id cursor moves past them.
+                        query_start = max(query_start, resume_from)
+                    count = 0
+                    try:
+                        async with movebank_slot(auth_config.username, ceiling=settings.MOVEBANK_PULL_MAX_CONNECTIONS):
+                            async for event in mb.get_individual_events_by_time(
+                                study_id=action_config.study_id,
+                                individual_id=ind.id,
+                                timestamp_start=query_start,
+                                timestamp_end=end_at,
+                                sensor_type_ids=[sensor_type_id],
+                                minimum_event_id=minimum_event_ids[sensor_type_id],
+                            ):
+                                events.append(event)  # single combined list; no per-sensor copy
+                                count += 1
+                    except NoConnectionSlot:
+                        # Budget exhausted (e.g. a backfill is saturating it). Prior
+                        # windows already persisted their cursors, so skip cleanly and
+                        # resume from the saved cursor on the next scheduled tick —
+                        # rather than raising a noisy action failure. This window's
+                        # partial fetch is discarded (not yet sent) and re-fetched next
+                        # tick; the event-id filter dedups.
+                        logger.warning(f"Pull skipped for {log_reference}: no Movebank connection slot")
+                        if individual_state.scan_from != saved_scan_from:
+                            await save_cursor_state()  # keep this run's empty-stretch progress
+                        return await finish(
+                            {"skipped": "no_connection_slot", "observations_sent": total_observations_sent},
+                            movebank_schedule.NO_SLOT, clear_waiting=False)
+                    except MBRateLimitError:
+                        # Movebank's 429 retries are exhausted: the same clean skip as
+                        # a missing slot (the slot is released on the way out).
+                        logger.warning(f"Pull skipped for {log_reference}: rate limited by Movebank")
+                        if individual_state.scan_from != saved_scan_from:
+                            await save_cursor_state()  # keep this run's empty-stretch progress
+                        return await finish(
+                            {"skipped": "rate_limited", "observations_sent": total_observations_sent},
+                            movebank_schedule.RATE_LIMITED, clear_waiting=False)
+                    sensor_event_counts[sensor_type_id] = count
+
+                if window_interrupted:
+                    # Out of time mid-window: nothing from it was sent, so drop the
+                    # partial fetch and resume from the saved cursor next tick.
+                    if (sensor_event_counts and batch_window_size > min_window
+                            and _window_fetch_outran_budget(window_started_at, 0.5 * settings.MAX_ACTION_EXECUTION_TIME, now=now)):
+                        # The fetch itself was too slow for the budget: retry a
+                        # smaller window next time so a repeat can still make progress.
+                        batch_window_size = max(min_window, batch_window_size / 2)
+                        individual_state.window_seconds = batch_window_size.total_seconds()
+                        await save_cursor_state()
+                    logger.info(f"Stopping {log_reference}: time budget used; resuming from the saved cursor.")
+                    break
+
+                if not sensor_event_counts:
+                    # Every sensor was already past this window: advance without
+                    # touching the saved cursor (v1 behavior).
+                    current_window_start = current_window_start + batch_window_size
+                    continue
+
+                observations = [
+                    obs for event in events
+                    if (obs := build_observation(
+                        event=event, device_name=device_name, subject_type=action_config.subject_type
+                    )) is not None
+                ]
+
+                # Overflow guard (as in the backfill): a window too dense to send in
+                # one run is discarded, shrunk, and re-fetched; the cursor stays put.
+                if len(observations) > settings.MAX_RECORDS_PER_PULL_WINDOW and batch_window_size > min_window:
+                    shrunk = (batch_window_size.total_seconds()
+                              * settings.MAX_RECORDS_PER_PULL_WINDOW / len(observations)
+                              * settings.BACKFILL_WINDOW_SHRINK_SAFETY)
+                    batch_window_size = max(min_window, timedelta(seconds=shrunk))
+                    individual_state.window_seconds = batch_window_size.total_seconds()
+                    await save_cursor_state()
+                    logger.info(
+                        f"Window for {log_reference} over cap ({len(observations)} > "
+                        f"{settings.MAX_RECORDS_PER_PULL_WINDOW}); shrunk to {batch_window_size.total_seconds():.0f}s, retrying"
+                    )
+                    continue
+                if len(observations) > settings.MAX_RECORDS_PER_PULL_WINDOW:
+                    logger.warning(
+                        f"Window for {log_reference} at floor ({settings.MIN_BACKFILL_WINDOW_SECONDS}s) still over cap "
+                        f"({len(observations)} observations); sending anyway"
                     )
 
-            total_observations_sent += len(observations)
-            current_window_start = current_window_start + batch_window_size
+                for batch in chunks(observations, settings.OBSERVATIONS_BATCH_SIZE):
+                    await send_observations_to_gundi(observations=batch, integration_id=integration_id)
 
-        if current_window_start > highest_date:
-            # Scanned up to the present: the next run starts from the sensor cursors again.
-            individual_state.scan_from = None
-        if individual_state.scan_from != saved_scan_from:
-            await save_cursor_state()
+                # Advance per-sensor cursors from what actually came back.
+                _advance_watermarks(individual_state, events, sensor_type_ids, sensor_type_timestamps, minimum_event_ids)
 
-    return {"observations_sent": total_observations_sent}
+                logger.info(
+                    f"Processed Movebank data for {log_reference}: {len(observations)} observations, "
+                    f"events by sensor: {sensor_event_counts}"
+                )
+
+                if events:
+                    fetched_any = True
+                    # Persist cursors whenever events were processed — sends happened
+                    # above, and even if the transform dropped every record, advancing
+                    # keeps unusable events from being refetched on the next run.
+                    individual_state.scan_from = None
+                    resume_from = None
+                    await state_manager.set_state(
+                        integration_id,
+                        CURSOR_STATE_ACTION_ID,
+                        json.loads(individual_state.json()),
+                        source_id=ind.id,
+                    )
+                    saved_scan_from = None
+                else:
+                    # Remember how far the empty stretch has been scanned, in case
+                    # the run stops before reaching the present.
+                    individual_state.scan_from = current_window_start + batch_window_size
+
+                total_observations_sent += len(observations)
+                current_window_start = current_window_start + batch_window_size
+
+            reached_now = current_window_start > highest_date
+            if reached_now:
+                # Scanned up to the present: the next run starts from the sensor cursors again.
+                individual_state.scan_from = None
+            if individual_state.scan_from != saved_scan_from:
+                await save_cursor_state()
+
+        result = {"observations_sent": total_observations_sent}
+        if reached_now:
+            outcome = movebank_schedule.FETCHED if fetched_any else movebank_schedule.NOTHING_NEW
+            return await finish(result, outcome, clear_waiting=True, events_seen=events_at_trigger)
+        if total_observations_sent >= MAXIMUM_RECORDS_PER_INDIVIDUAL:
+            # Record cap reached before the present: more is waiting, but this
+            # bird was served.
+            return await finish(result, movebank_schedule.TIME_BUDGET, clear_waiting=True)
+        # Out of time before the present (a window was interrupted, or the deadline
+        # passed between windows).
+        return await finish(result, movebank_schedule.TIME_BUDGET, clear_waiting=fetched_any)
+    except Exception:
+        if not recorded:
+            await finish(None, movebank_schedule.ERROR, clear_waiting=False)
+        raise
 
 
 def _backfill_dry_run_report(job_id, action_config, individuals, ranges, queued, skipped_existing, now) -> dict:

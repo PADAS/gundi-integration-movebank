@@ -53,6 +53,28 @@ def mock_state_manager_redis(mocker):
     mocker.patch("app.actions.handlers.state_manager.delete_state", AsyncMock(return_value=None))
 
 
+@pytest.fixture(autouse=True)
+def mock_schedule(mocker):
+    """Stub the per-bird pull schedule's Redis calls: every bird is due by
+    default and nothing is written. The pure rules (is_due, next_due, overdue)
+    stay real. Tests read or re-program the mocks on the returned object."""
+    from types import SimpleNamespace
+    from app.services.movebank_schedule import ScheduleSnapshot
+
+    target = "app.actions.handlers.movebank_schedule"
+    return SimpleNamespace(
+        read_bird=mocker.patch(f"{target}.read_bird", AsyncMock(return_value=(None, False))),
+        read_schedule=mocker.patch(
+            f"{target}.read_schedule",
+            AsyncMock(return_value=ScheduleSnapshot(entries={}, waiting={}, forced=set())),
+        ),
+        record_outcome=mocker.patch(f"{target}.record_outcome", AsyncMock(return_value=None)),
+        mark_waiting=mocker.patch(f"{target}.mark_waiting", AsyncMock(return_value=None)),
+        force_due=mocker.patch(f"{target}.force_due", AsyncMock(return_value=None)),
+        clear_forced=mocker.patch(f"{target}.clear_forced", AsyncMock(return_value=None)),
+    )
+
+
 @pytest.fixture
 def integration():
     integration = MagicMock()

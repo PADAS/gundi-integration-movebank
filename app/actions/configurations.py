@@ -105,6 +105,9 @@ class PullEventsForIndividualConfig(InternalActionConfiguration):
     individual: Individual
     maximum_lookback_hours: int = 24
     subject_type: str = DEFAULT_SUBJECT_TYPE
+    # The individual's Movebank event count when the study-level pull triggered
+    # this run; a change lets the bird be pulled before its next due time.
+    number_of_events_at_trigger: Optional[int] = None
 
     _subject_type = validator("subject_type", pre=True, allow_reuse=True)(_blank_subject_type_is_the_default)
 

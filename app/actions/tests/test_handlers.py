@@ -167,35 +167,293 @@ async def test_pull_events_chunks_sends_by_configured_batch_size(
     assert [len(call.kwargs["observations"]) for call in mock_send.await_args_list] == [2, 2, 1]
 
 
+def _recorded(mock_schedule):
+    """(outcome, clear_waiting, events_seen) of the single record_outcome call."""
+    mock_schedule.record_outcome.assert_awaited_once()
+    kw = mock_schedule.record_outcome.await_args.kwargs
+    return kw["outcome"], kw["clear_waiting"], kw["events_seen"]
+
+
 @pytest.mark.asyncio
-async def test_pull_events_skips_individual_in_quiet_period(
-        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store
+async def test_pull_records_fetched_with_event_count(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
 ):
-    mock_state_store[(str(integration.id), "pull_events_for_individual_quiet", "111")] = {"quiet": True}
-    mock_send = mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock())
+    mock_movebank_client.get_individual_events_by_time = make_events_generator(
+        [_gps_event(100, "2026-01-01 10:00:00.000")])
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
 
     result = await action_pull_events_for_individual(
-        integration=integration, action_config=_sub_action_config()
+        integration=integration, action_config=_sub_action_config(number_of_events_at_trigger=120)
     )
 
-    assert result == {"skipped": "quiet_period"}
-    assert mock_send.await_count == 0
+    assert result == {"observations_sent": 1}
+    assert _recorded(mock_schedule) == ("fetched", True, 120)
+    kw = mock_schedule.record_outcome.await_args.kwargs
+    assert kw["previous"] is None
+    assert kw["schedule_enabled"] is True
+    assert mock_schedule.record_outcome.await_args.args == (str(integration.id), "111")
 
 
 @pytest.mark.asyncio
-async def test_pull_events_sets_quiet_period_when_window_is_empty(
-        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store
+async def test_pull_records_nothing_new_when_window_is_empty(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
 ):
     mock_movebank_client.get_individual_events_by_time = make_events_generator([])
     mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock())
 
     result = await action_pull_events_for_individual(
-        integration=integration, action_config=_sub_action_config()
+        integration=integration, action_config=_sub_action_config(number_of_events_at_trigger=120)
     )
 
     assert result["observations_sent"] == 0
-    quiet = mock_state_store.get((str(integration.id), "pull_events_for_individual_quiet", "111"))
-    assert quiet == {"quiet": True}
+    assert _recorded(mock_schedule) == ("nothing_new", True, 120)
+    # The old one-hour quiet flag is gone: the schedule decides when to look again.
+    assert not any(key[1] == "pull_events_for_individual_quiet" for key in mock_state_store)
+
+
+@pytest.mark.asyncio
+async def test_pull_records_no_slot_and_keeps_waiting(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule, caplog
+):
+    import logging
+    from app.services.movebank_connections import NoConnectionSlot
+
+    def _raise(*a, **k):
+        raise NoConnectionSlot("full")
+    mocker.patch("app.actions.handlers.movebank_slot", _raise)
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    with caplog.at_level(logging.WARNING, logger="app.actions.handlers"):
+        result = await action_pull_events_for_individual(
+            integration=integration, action_config=_sub_action_config(number_of_events_at_trigger=120)
+        )
+
+    assert result["skipped"] == "no_connection_slot"
+    assert _recorded(mock_schedule) == ("no_slot", False, None)
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("Pull skipped for" in m and "individual:111" in m and "no Movebank connection slot" in m
+               for m in warnings)
+
+
+@pytest.mark.asyncio
+async def test_pull_rate_limited_is_a_recorded_skip(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule, caplog
+):
+    import logging
+    from movebank_client.errors import MBRateLimitError
+
+    async def _gen(**kwargs):
+        yield _gps_event(100, "2026-01-01 10:00:00.000")
+        raise MBRateLimitError("Rate limit retries exhausted")
+    mock_movebank_client.get_individual_events_by_time = _gen
+    mock_send = mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    with caplog.at_level(logging.WARNING, logger="app.actions.handlers"):
+        result = await action_pull_events_for_individual(
+            integration=integration, action_config=_sub_action_config(number_of_events_at_trigger=120)
+        )
+
+    assert result == {"skipped": "rate_limited", "observations_sent": 0}
+    assert mock_send.await_count == 0  # the partial window is discarded, not sent
+    assert _recorded(mock_schedule) == ("rate_limited", False, None)
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("Pull skipped for" in m and "individual:111" in m and "rate limited by Movebank" in m
+               for m in warnings)
+
+
+@pytest.mark.asyncio
+async def test_pull_rate_limited_keeps_empty_stretch_progress(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    # Like the no-slot skip, a rate limit after an empty window saves how far
+    # the empty stretch was scanned.
+    from movebank_client.errors import MBRateLimitError
+    key = (str(integration.id), "pull_events_for_individual", "111")
+    cursor_ts = datetime.now(tz=timezone.utc) - timedelta(days=15)
+    state = IndividualState(individual_id="111", study_id="12345")
+    state.update_sensor_state(653, cursor_ts, 500)
+    mock_state_store[key] = state.dict()
+    calls = {"count": 0}
+
+    async def _gen(**kwargs):
+        calls["count"] += 1
+        if calls["count"] > 1:
+            raise MBRateLimitError("Rate limit retries exhausted")
+        return
+        yield
+    mock_movebank_client.get_individual_events_by_time = _gen
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    assert result["skipped"] == "rate_limited"
+    assert IndividualState.parse_obj(mock_state_store[key]).scan_from == cursor_ts + timedelta(days=5)
+
+
+@pytest.mark.asyncio
+async def test_pull_records_error_and_reraises(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    mock_movebank_client.get_individual_events_by_time = make_events_generator(
+        [_gps_event(100, "2026-01-01 10:00:00.000")])
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(side_effect=RuntimeError("boom")))
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await action_pull_events_for_individual(
+            integration=integration, action_config=_sub_action_config(number_of_events_at_trigger=120)
+        )
+
+    assert _recorded(mock_schedule) == ("error", False, None)
+
+
+@pytest.mark.asyncio
+async def test_pull_cancellation_records_nothing(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    mock_movebank_client.get_individual_events_by_time = make_events_generator(
+        [_gps_event(100, "2026-01-01 10:00:00.000")])
+    mocker.patch("app.actions.handlers.send_observations_to_gundi",
+                 AsyncMock(side_effect=asyncio.CancelledError()))
+
+    with pytest.raises(asyncio.CancelledError):
+        await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    assert not mock_schedule.record_outcome.called
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_window_size, clear_waiting", [(0, False), (5, True)])
+async def test_pull_time_budget_clears_waiting_only_if_a_window_was_sent(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule,
+        first_window_size, clear_waiting
+):
+    gen, calls = make_sized_events_generator([first_window_size, 0])
+    mock_movebank_client.get_individual_events_by_time = gen
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+    # Time for one 5-day window of a 15-day scan only.
+    clock = iter([0, 0, 0])
+    mocker.patch("app.actions.handlers.time.monotonic", side_effect=lambda: next(clock, 10_000))
+
+    await action_pull_events_for_individual(
+        integration=integration,
+        action_config=_sub_action_config(maximum_lookback_hours=360, number_of_events_at_trigger=120),
+    )
+
+    assert calls["count"] == 1
+    assert _recorded(mock_schedule) == ("time_budget", clear_waiting, None)
+
+
+@pytest.mark.asyncio
+async def test_pull_time_budget_when_window_is_interrupted(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    mock_movebank_client.get_individual_events_by_time = make_events_generator([])
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+    # Deadline and loop check pass; the first per-sensor check is already out of time.
+    clock = iter([0, 0])
+    mocker.patch("app.actions.handlers.time.monotonic", side_effect=lambda: next(clock, 10_000))
+
+    await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    assert _recorded(mock_schedule) == ("time_budget", False, None)
+
+
+@pytest.mark.asyncio
+async def test_pull_record_cap_before_now_is_time_budget(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    mocker.patch("app.actions.handlers.MAXIMUM_RECORDS_PER_INDIVIDUAL", 1)
+    gen, calls = make_sized_events_generator([1])
+    mock_movebank_client.get_individual_events_by_time = gen
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    await action_pull_events_for_individual(
+        integration=integration,
+        action_config=_sub_action_config(maximum_lookback_hours=360, number_of_events_at_trigger=120),
+    )
+
+    assert calls["count"] == 1
+    assert _recorded(mock_schedule) == ("time_budget", True, None)
+
+
+@pytest.mark.asyncio
+async def test_pull_not_pullable_without_timestamp_start(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    result = await action_pull_events_for_individual(
+        integration=integration,
+        action_config=_sub_action_config(individual_overrides={"timestamp_start": ""},
+                                         number_of_events_at_trigger=120),
+    )
+
+    assert result == {"skipped": "no_timestamp_start"}
+    assert _recorded(mock_schedule) == ("not_pullable", True, None)
+
+
+@pytest.mark.asyncio
+async def test_pull_not_pullable_without_supported_sensors(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    result = await action_pull_events_for_individual(
+        integration=integration,
+        action_config=_sub_action_config(individual_overrides={"sensor_type_ids": "no-such-sensor"}),
+    )
+
+    assert result == {"skipped": "no_supported_sensors"}
+    assert _recorded(mock_schedule) == ("not_pullable", True, None)
+
+
+@pytest.mark.asyncio
+async def test_pull_skips_when_not_due(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    from app.services.movebank_schedule import BirdSchedule
+    mock_movebank_client.get_individual_events_by_time = mocker.MagicMock()
+    mock_schedule.read_bird.return_value = (BirdSchedule(due_at=time.time() + 3600, events_seen=120), False)
+
+    result = await action_pull_events_for_individual(
+        integration=integration, action_config=_sub_action_config(number_of_events_at_trigger=120)
+    )
+
+    assert result == {"skipped": "not_due"}
+    assert not mock_movebank_client.get_individual_events_by_time.called
+    assert not mock_schedule.record_outcome.called
+    mock_schedule.read_bird.assert_awaited_once_with(str(integration.id), "111")
+
+
+@pytest.mark.asyncio
+async def test_pull_runs_when_event_count_changed_before_due_time(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    from app.services.movebank_schedule import BirdSchedule
+    entry = BirdSchedule(due_at=time.time() + 3600, events_seen=120)
+    mock_schedule.read_bird.return_value = (entry, False)
+    mock_movebank_client.get_individual_events_by_time = make_events_generator(
+        [_gps_event(100, "2026-01-01 10:00:00.000")])
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    result = await action_pull_events_for_individual(
+        integration=integration, action_config=_sub_action_config(number_of_events_at_trigger=121)
+    )
+
+    assert result == {"observations_sent": 1}
+    assert _recorded(mock_schedule) == ("fetched", True, 121)
+    assert mock_schedule.record_outcome.await_args.kwargs["previous"] is entry
+
+
+@pytest.mark.asyncio
+async def test_pull_uses_pull_ceiling_for_slots(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_connection_slot
+):
+    mock_movebank_client.get_individual_events_by_time = make_events_generator([])
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    assert mock_connection_slot.call_args_list
+    for call in mock_connection_slot.call_args_list:
+        assert call.args == ("user",)
+        assert call.kwargs == {"ceiling": 20}
 
 
 @pytest.mark.asyncio
@@ -610,8 +868,6 @@ async def test_pull_events_advances_cursor_when_all_events_are_unusable(
     saved = mock_state_store.get((str(integration.id), "pull_events_for_individual", "111"))
     assert saved is not None
     assert IndividualState.parse_obj(saved).get_sensor_state(653).highest_event_id == 100
-    # ...and no quiet period, because the window did return events.
-    assert (str(integration.id), "pull_events_for_individual_quiet", "111") not in mock_state_store
 
 
 @pytest.mark.asyncio
@@ -784,9 +1040,9 @@ async def test_pull_acquires_connection_slot(
     )
 
     # The pull opened at least one connection under the shared semaphore,
-    # keyed by the integration's Movebank username.
+    # keyed by the integration's Movebank username, under the pull's ceiling.
     assert slot.called
-    slot.assert_called_with("user")
+    slot.assert_called_with("user", ceiling=20)
 
 
 @pytest.mark.asyncio
@@ -3612,10 +3868,9 @@ async def test_auth_logs_carry_no_credentials_or_token(mock_movebank_client, cap
 
 @pytest.mark.asyncio
 async def test_pull_events_resumes_an_empty_stretch_across_runs(
-        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
 ):
     key = (str(integration.id), "pull_events_for_individual", "111")
-    quiet_key = (str(integration.id), "pull_events_for_individual_quiet", "111")
     cursor_ts = datetime.now(tz=timezone.utc) - timedelta(days=15)
     state = IndividualState(individual_id="111", study_id="12345")
     state.update_sensor_state(653, cursor_ts, 500)
@@ -3632,7 +3887,9 @@ async def test_pull_events_resumes_an_empty_stretch_across_runs(
     saved = IndividualState.parse_obj(mock_state_store[key])
     assert saved.scan_from == cursor_ts + timedelta(days=5)
     assert saved.get_sensor_state(653).latest_timestamp == cursor_ts  # event cursor untouched
-    assert quiet_key not in mock_state_store  # the present was not reached yet
+    # The present was not reached yet, and no window had events.
+    assert mock_schedule.record_outcome.await_args.kwargs["outcome"] == "time_budget"
+    assert mock_schedule.record_outcome.await_args.kwargs["clear_waiting"] is False
 
     # Run 2 has time to spare: it starts after the stretch run 1 scanned and reaches the present.
     mocker.patch("app.actions.handlers.time.monotonic", return_value=0)
@@ -3644,7 +3901,8 @@ async def test_pull_events_resumes_an_empty_stretch_across_runs(
     assert len(calls["windows"]) > 2
     assert all(w[0] >= cursor_ts + timedelta(days=5) for w in calls["windows"][2:])
     assert IndividualState.parse_obj(mock_state_store[key]).scan_from is None
-    assert quiet_key in mock_state_store
+    assert mock_schedule.record_outcome.await_args.kwargs["outcome"] == "nothing_new"
+    assert mock_schedule.record_outcome.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -3738,7 +3996,7 @@ async def test_pull_events_keeps_scan_progress_when_slot_runs_out(
     slots = {"count": 0}
 
     @asynccontextmanager
-    async def slot_once(username):
+    async def slot_once(username, **kwargs):
         slots["count"] += 1
         if slots["count"] > 1:
             raise NoConnectionSlot("full")
