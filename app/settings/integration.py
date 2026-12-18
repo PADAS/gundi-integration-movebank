@@ -31,6 +31,16 @@ ACCESSORY_SETTLING_HOURS = env.int("ACCESSORY_SETTLING_HOURS", 12)
 # events at the tag's average rate.
 GPS_SETTLING_HOURS = env.int("GPS_SETTLING_HOURS", 72)
 SETTLING_MAX_EVENTS = env.int("SETTLING_MAX_EVENTS", 5000)
+# Per-bird pull schedule. After a pull with data a bird is checked again after
+# PULL_RECHECK_INTERVAL_SECONDS; each consecutive empty pull doubles that wait,
+# capped at PULL_SAFETY_INTERVAL_SECONDS. A changed Movebank event count also
+# makes a bird due. Set both equal for a flat check.
+PULL_RECHECK_INTERVAL_SECONDS = env.int("PULL_RECHECK_INTERVAL_SECONDS", 3600)
+PULL_SAFETY_INTERVAL_SECONDS = env.int("PULL_SAFETY_INTERVAL_SECONDS", 21600)
+# Off restores the old behaviour: every bird is tried on every tick.
+PULL_SCHEDULE_ENABLED = env.bool("PULL_SCHEDULE_ENABLED", True)
+# Warn when a listed bird has been due and waiting longer than this many hours.
+OVERDUE_WARNING_HOURS = env.float("OVERDUE_WARNING_HOURS", 3)
 # Rolling-queue width for a backfill job: how many individuals are in flight at
 # once. Deliberately below MOVEBANK_MAX_CONNECTIONS so backfill never starves
 # the steady-state pull or other integrations on the same username.

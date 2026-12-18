@@ -54,6 +54,16 @@ This is Gundi's integration for pulling data from Movebank Studies.
   that reach Movebank late with earlier timestamps are not skipped.
 - `SETTLING_MAX_EVENTS` (default 5000) — caps the GPS re-read for dense tags:
   the margin shrinks to the time this many events span at the tag's average rate.
+- `PULL_RECHECK_INTERVAL_SECONDS` (default 3600) — how long after a pull that
+  found data a bird is checked again. Each consecutive empty pull doubles the
+  wait, up to `PULL_SAFETY_INTERVAL_SECONDS`.
+- `PULL_SAFETY_INTERVAL_SECONDS` (default 21600) — longest wait between checks
+  of one bird (default sequence 1 h, 2 h, 4 h, 6 h). Set equal to
+  `PULL_RECHECK_INTERVAL_SECONDS` for a flat check.
+- `PULL_SCHEDULE_ENABLED` (default `true`) — set `false` to try every bird on
+  every tick, as before the schedule existed.
+- `OVERDUE_WARNING_HOURS` (default 3) — log a warning for a bird that has been
+  waiting for a pull longer than this.
 - `BACKFILL_MAX_CONCURRENCY` (default 8) — individuals in flight per backfill job.
 - `REFERENCE_CACHE_TTL_SECONDS` (default 600) — how long the study and
   individual lists behind the pickers are cached. The portal queries on every

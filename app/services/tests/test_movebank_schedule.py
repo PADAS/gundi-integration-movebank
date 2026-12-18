@@ -1,0 +1,225 @@
+import json
+import logging
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+import redis as redis_errors
+
+from app import settings
+from app.services import movebank_schedule
+from app.services.movebank_schedule import (
+    ERROR, FETCHED, NO_SLOT, NOT_PULLABLE, NOTHING_NEW, RATE_LIMITED, REREAD, TIME_BUDGET,
+    BirdSchedule, ScheduleSnapshot,
+    clear_forced, force_due, is_due, mark_waiting, next_due, overdue,
+    read_bird, read_schedule, record_outcome,
+)
+
+INTEGRATION = "int-1"
+
+
+@pytest.fixture
+def mock_redis(mocker):
+    movebank_schedule._shared_client = None
+    pipe = MagicMock()
+    pipe.execute = AsyncMock(return_value=[{}, {}, set()])
+    client = MagicMock()
+    client.pipeline.return_value = pipe
+    client.pipe = pipe
+    redis_module = MagicMock()
+    redis_module.Redis.return_value = client
+    redis_module.RedisError = redis_errors.RedisError
+    mocker.patch("app.services.movebank_schedule.redis", redis_module)
+    yield client
+    movebank_schedule._shared_client = None
+
+
+def _entry(**kw):
+    return BirdSchedule(**kw)
+
+
+def _stored(entry: BirdSchedule) -> bytes:
+    return json.dumps(entry.__dict__).encode()
+
+
+def _written_entry(pipe) -> BirdSchedule:
+    call = pipe.hset.call_args
+    return BirdSchedule(**json.loads(call.args[2]))
+
+
+def test_is_due_without_entry():
+    assert is_due(None, now=1, number_of_events=None, forced=False, schedule_enabled=True)
+
+
+def test_is_due_when_time_passed():
+    e = _entry(due_at=100)
+    assert is_due(e, now=100, number_of_events=None, forced=False, schedule_enabled=True)
+    assert not is_due(e, now=99, number_of_events=None, forced=False, schedule_enabled=True)
+
+
+def test_is_due_when_event_count_changed():
+    e = _entry(due_at=100, events_seen=10)
+    assert is_due(e, now=50, number_of_events=11, forced=False, schedule_enabled=True)
+
+
+def test_is_due_when_event_count_dropped():
+    e = _entry(due_at=100, events_seen=10)
+    assert is_due(e, now=50, number_of_events=7, forced=False, schedule_enabled=True)
+
+
+def test_not_due_when_count_unknown():
+    e = _entry(due_at=100, events_seen=10)
+    assert not is_due(e, now=50, number_of_events=None, forced=False, schedule_enabled=True)
+
+
+def test_switch_off_ignores_event_count():
+    e = _entry(due_at=100, events_seen=10)
+    assert not is_due(e, now=50, number_of_events=11, forced=False, schedule_enabled=False)
+
+
+def test_forced_bird_is_due():
+    e = _entry(due_at=100, events_seen=10)
+    assert is_due(e, now=50, number_of_events=10, forced=True, schedule_enabled=True)
+
+
+def test_next_due_values():
+    no_jitter = lambda: 0.0
+    assert next_due(FETCHED, now=1000, schedule_enabled=True, rng=no_jitter) == 4600
+    assert next_due(FETCHED, now=1000, schedule_enabled=True, rng=lambda: 1.0) == 1000 + 3600 * 0.8
+    assert next_due(FETCHED, now=1000, schedule_enabled=False) == 1000
+    for streak, wait in ((1, 7200), (2, 14400), (3, 21600), (9, 21600)):
+        assert next_due(NOTHING_NEW, now=1000, schedule_enabled=True, empty_streak=streak, rng=no_jitter) == 1000 + wait
+    assert next_due(NOTHING_NEW, now=1000, schedule_enabled=True, empty_streak=3, rng=lambda: 1.0) == 1000 + 21600 * 0.8
+    assert next_due(NOTHING_NEW, now=1000, schedule_enabled=False, empty_streak=3) == 4600
+    assert next_due(NOT_PULLABLE, now=1000, schedule_enabled=True) == 4600
+    for o in (NO_SLOT, RATE_LIMITED, TIME_BUDGET, ERROR, REREAD):
+        assert next_due(o, now=1000, schedule_enabled=True) == 1000
+
+
+def test_flat_interval_when_recheck_equals_safety(mocker):
+    mocker.patch.object(settings, "PULL_RECHECK_INTERVAL_SECONDS", 3600)
+    mocker.patch.object(settings, "PULL_SAFETY_INTERVAL_SECONDS", 3600)
+    for streak in range(1, 6):
+        assert next_due(NOTHING_NEW, now=1000, schedule_enabled=True, empty_streak=streak, rng=lambda: 0.0) == 4600
+
+
+@pytest.mark.asyncio
+async def test_record_outcome_tracks_empty_streak(mock_redis):
+    pipe = mock_redis.pipe
+    kw = dict(now=1000, events_seen=5, clear_waiting=False, schedule_enabled=True)
+    await record_outcome(INTEGRATION, "b1", previous=None, outcome=NOTHING_NEW, **kw)
+    first = _written_entry(pipe)
+    assert first.empty_streak == 1
+    await record_outcome(INTEGRATION, "b1", previous=first, outcome=NOTHING_NEW, **kw)
+    second = _written_entry(pipe)
+    assert second.empty_streak == 2
+    await record_outcome(INTEGRATION, "b1", previous=second, outcome=FETCHED, **kw)
+    third = _written_entry(pipe)
+    assert third.empty_streak == 0
+    await record_outcome(INTEGRATION, "b1", previous=second, outcome=NO_SLOT, **kw)
+    assert _written_entry(pipe).empty_streak == 2
+
+
+@pytest.mark.asyncio
+async def test_record_outcome_success_stores_count_and_clears_waiting(mock_redis):
+    pipe = mock_redis.pipe
+    await record_outcome(INTEGRATION, "b1", previous=None, outcome=FETCHED, now=1000,
+                         events_seen=42, clear_waiting=True, schedule_enabled=True)
+    written = _written_entry(pipe)
+    assert written.events_seen == 42
+    assert written.last_success_at == 1000
+    assert written.last_outcome == FETCHED
+    assert 1000 + 3600 * 0.8 <= written.due_at <= 4600
+    pipe.hdel.assert_called_once_with(movebank_schedule.waiting_key(INTEGRATION), "b1")
+    assert pipe.hset.call_args.args[0] == movebank_schedule.schedule_key(INTEGRATION)
+    assert pipe.expire.call_count >= 1
+
+
+@pytest.mark.asyncio
+async def test_record_outcome_miss_keeps_last_success_and_count(mock_redis):
+    pipe = mock_redis.pipe
+    prev = _entry(last_success_at=5, events_seen=10)
+    await record_outcome(INTEGRATION, "b1", previous=prev, outcome=NO_SLOT, now=1000,
+                         events_seen=99, clear_waiting=False, schedule_enabled=True)
+    written = _written_entry(pipe)
+    assert written.last_success_at == 5
+    assert written.events_seen == 10
+    assert written.last_outcome == NO_SLOT
+    assert written.due_at == 1000
+    pipe.hdel.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_changed_count_is_not_due_again_after_a_successful_pull(mock_redis):
+    pipe = mock_redis.pipe
+    await record_outcome(INTEGRATION, "b1", previous=_entry(due_at=0, events_seen=5),
+                         outcome=NOTHING_NEW, now=1000, events_seen=7,
+                         clear_waiting=True, schedule_enabled=True)
+    written = _written_entry(pipe)
+    assert not is_due(written, now=1001, number_of_events=7, forced=False, schedule_enabled=True)
+
+
+@pytest.mark.asyncio
+async def test_mark_waiting_does_not_overwrite_earlier_time(mock_redis):
+    pipe = mock_redis.pipe
+    await mark_waiting(INTEGRATION, ["b1", "b2"], 500.0)
+    assert pipe.hsetnx.call_count == 2
+    pipe.hsetnx.assert_any_call(movebank_schedule.waiting_key(INTEGRATION), "b1", 500.0)
+    pipe.hset.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_read_schedule_skips_malformed_entries(mock_redis):
+    good = _entry(due_at=10, events_seen=3, empty_streak=2)
+    mock_redis.pipe.execute = AsyncMock(return_value=[
+        {b"good": _stored(good), b"bad": b"not json", b"wrong": b'{"nope": 1}'},
+        {b"w1": b"123.5"},
+        {b"f1"},
+    ])
+    snap = await read_schedule(INTEGRATION)
+    assert snap.entries == {"good": good}
+    assert snap.waiting == {"w1": 123.5}
+    assert snap.forced == {"f1"}
+
+
+@pytest.mark.asyncio
+async def test_read_bird_returns_entry_and_forced(mock_redis):
+    good = _entry(due_at=10)
+    mock_redis.pipe.execute = AsyncMock(return_value=[_stored(good), {b"b1"}.__contains__(b"b1")])
+    entry, forced = await read_bird(INTEGRATION, "b1")
+    assert entry == good
+    assert forced is True
+
+
+@pytest.mark.asyncio
+async def test_read_schedule_returns_empty_on_redis_error(mock_redis, caplog):
+    mock_redis.pipe.execute = AsyncMock(side_effect=redis_errors.RedisError("down"))
+    with caplog.at_level(logging.WARNING):
+        snap = await read_schedule(INTEGRATION)
+        bird = await read_bird(INTEGRATION, "b1")
+    assert snap == ScheduleSnapshot(entries={}, waiting={}, forced=set())
+    assert bird == (None, False)
+    assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 2
+
+
+@pytest.mark.asyncio
+async def test_writes_swallow_redis_errors(mock_redis, caplog):
+    mock_redis.pipe.execute = AsyncMock(side_effect=redis_errors.RedisError("down"))
+    with caplog.at_level(logging.WARNING):
+        await record_outcome(INTEGRATION, "b1", previous=None, outcome=FETCHED, now=1,
+                             events_seen=1, clear_waiting=True, schedule_enabled=True)
+        await mark_waiting(INTEGRATION, ["b1"], 1.0)
+        await force_due(INTEGRATION, ["b1"])
+        await clear_forced(INTEGRATION, "b1")
+    assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 4
+
+
+def test_overdue_only_lists_birds_in_listing_and_over_threshold():
+    now = 100 * 3600.0
+    snap = ScheduleSnapshot(
+        entries={"a": _entry(last_outcome=NO_SLOT)},
+        waiting={"a": now - 5 * 3600, "b": now - 4 * 3600, "c": now - 3 * 3600,
+                 "d": now - 2 * 3600, "gone": now - 50 * 3600},
+        forced=set(),
+    )
+    result = overdue(snap, listed_ids=["a", "b", "c", "d"], now=now, threshold_hours=3)
+    assert result == [("a", 5.0, NO_SLOT), ("b", 4.0, None), ("c", 3.0, None)]
