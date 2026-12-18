@@ -39,11 +39,16 @@ This is Gundi's integration for pulling data from Movebank Studies.
   back as `unknown_individual_ids`, and an individual that already has a
   request from an earlier or equal date keeps it. Nothing is fetched by the
   action itself: the individual's next `pull_events_for_individual` run
-  re-reads from `start` up to its earliest sensor cursor (or now, if it has
-  none) with no event-id filter, instead of pulling forward. Progress is saved
-  after every window, so a re-read too big for one run continues on the
-  following runs; the pull cursors are never changed, and normal pulling
-  resumes once the re-read is done. Records already delivered in the range are
+  re-reads each sensor from `start` up to that sensor's own cursor (or now, if
+  it has none) with no event-id filter, instead of pulling forward; a sensor
+  whose cursor is at or before `start` is skipped, and a request with nothing
+  to read is dropped with a warning. Progress is saved after every window, so
+  a re-read too big for one run continues on the following runs; the pull
+  cursors are never changed, and normal pulling resumes once the re-read is
+  done. While a re-read is in progress the individual is not pulled forward,
+  so its live data pauses until the re-read finishes. An individual that
+  cannot be pulled (no start timestamp or no supported sensor) has its
+  request dropped with a warning. Records already delivered in the range are
   sent again on purpose; Gundi is expected to drop them as duplicates.
 - **list_studies** and **list_individuals** (reference, called by the portal) —
   feed the searchable pickers on the Study ID and Individual IDs form fields,
@@ -76,9 +81,13 @@ This is Gundi's integration for pulling data from Movebank Studies.
   of one bird (default sequence 1 h, 2 h, 4 h, 6 h). Set equal to
   `PULL_RECHECK_INTERVAL_SECONDS` for a flat check.
 - `PULL_SCHEDULE_ENABLED` (default `true`) — set `false` to try every bird on
-  every tick, as before the schedule existed.
+  every tick, as before the schedule existed. Turning it off does not shorten
+  back-offs already scheduled: a bird keeps its stored next-due time, up to
+  `PULL_SAFETY_INTERVAL_SECONDS` away.
 - `OVERDUE_WARNING_HOURS` (default 3) — log a warning for a bird that has been
-  waiting for a pull longer than this.
+  waiting for a pull longer than this. On first deploy expect overdue warnings
+  from this hour on until the fleet settles into its schedule; raise it for the
+  first day if they are noise.
 - `BACKFILL_MAX_CONCURRENCY` (default 8) — individuals in flight per backfill job.
 - `REFERENCE_CACHE_TTL_SECONDS` (default 600) — how long the study and
   individual lists behind the pickers are cached. The portal queries on every

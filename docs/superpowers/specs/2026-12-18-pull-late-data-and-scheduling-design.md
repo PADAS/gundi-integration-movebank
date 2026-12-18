@@ -97,9 +97,14 @@ the cursor for accessory data only. Extend it to GPS.
   `ACCESSORY_SETTLING_HOURS` (12).
 - Same guard as today: no re-read until the sensor has a real cursor
   (`minimum_event_id > 1`).
-- Dedup is the existing event-id filter (`minimum_event_id`, applied by
-  movebank-client after download). Cursors never move backward (already true in
-  `_advance_watermarks`).
+- Dedup is the event-id filter (`minimum_event_id`), applied only to events
+  at or before the sensor's timestamp cursor at query time; an event newer than
+  that cursor has never been sent and is always kept, whatever its id (an
+  unparseable timestamp falls back to the id filter). A filter on every event
+  would drop unsent newer fixes once a late fix with a higher id lifts the id
+  cursor. The handler applies the rule (`_keep_pulled_event`) and turns
+  movebank-client's own filter off. Cursors never move backward (already true
+  in `_advance_watermarks`).
 - **Density bound.** The filter is client-side, so the re-read downloads every
   row in the margin. For dense tags that is too much. Bound the margin per bird:
   `margin = min(GPS_SETTLING_HOURS, hours expected to hold
@@ -112,7 +117,10 @@ the cursor for accessory data only. Extend it to GPS.
 **Must verify before building (V1):** late-arriving fixes carry event ids
 higher than fixes already seen. Check against Movebank for A234562: the fixes
 at 7 Dec 07:00–12:00 UTC arrived after those at 13:00–16:00; their event ids
-should be higher. If they are not, the event-id filter would still drop them
+should be higher. The check must also confirm that this always holds: a fix
+that reaches Movebank later always gets a higher event id than every fix
+already present. The dedup rule above rests on that alone. If it does not
+hold, the event-id filter would still drop them
 and part 1 needs a different dedup: a per-bird, per-sensor set of seen event
 ids covering the margin (Redis, TTL of the margin). Stop and report in that
 case rather than choosing silently.
@@ -267,9 +275,10 @@ the pull's coverage floor. Add a small operator action.
   minutes after reading it and would overwrite a request written in between.
   It also marks the bird due now. It does no fetching itself.
 - The next pull for that bird, seeing the request, scans from there with
-  `minimum_event_id = 1` for every sensor, window by window under the existing
-  per-run caps, advancing the request's `from` as windows complete and deleting
-  the request when it passes the sensor cursors. Normal cursors are untouched
+  `minimum_event_id = 1` for every sensor, each sensor up to its own cursor
+  (a sensor whose cursor is at or before `from` is skipped), window by window
+  under the existing per-run caps, advancing the request's `from` as windows
+  complete and deleting the request when it passes the sensor cursors. Normal cursors are untouched
   and never move backward.
 - A new request for a bird with one in progress replaces it only if its start
   is earlier.
