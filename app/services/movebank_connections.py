@@ -71,15 +71,16 @@ async def movebank_slot(username: str, *, ttl_seconds: int = 600, ceiling: Optio
     integration on the same Redis. Raises NoConnectionSlot if at capacity.
 
     `ceiling` caps how many slots may be held when this one is taken; None means
-    settings.MOVEBANK_MAX_CONNECTIONS. A lower ceiling for one kind of caller
-    leaves headroom for callers that use the full budget.
+    settings.MOVEBANK_MAX_CONNECTIONS, and a larger value is cut down to it. A
+    lower ceiling for one kind of caller leaves headroom for callers that use
+    the full budget.
 
     Slots are members of a per-username sorted set scored by expiry time, so a
     crashed holder's slot self-expires (purged on the next acquire) rather than
     leaking the budget permanently.
     """
-    if ceiling is None:
-        ceiling = settings.MOVEBANK_MAX_CONNECTIONS
+    # A caller's own ceiling never exceeds the shared budget.
+    ceiling = settings.MOVEBANK_MAX_CONNECTIONS if ceiling is None else min(ceiling, settings.MOVEBANK_MAX_CONNECTIONS)
     client = _client()
     key = connection_key(username)
     token = str(uuid.uuid4())
@@ -97,8 +98,8 @@ async def wait_for_movebank_slot(
 ):
     """Like movebank_slot, but retries with a random 1-3 s pause until
     `wait_seconds` has elapsed, then raises NoConnectionSlot."""
-    if ceiling is None:
-        ceiling = settings.MOVEBANK_MAX_CONNECTIONS
+    # A caller's own ceiling never exceeds the shared budget.
+    ceiling = settings.MOVEBANK_MAX_CONNECTIONS if ceiling is None else min(ceiling, settings.MOVEBANK_MAX_CONNECTIONS)
     client = _client()
     key = connection_key(username)
     token = str(uuid.uuid4())

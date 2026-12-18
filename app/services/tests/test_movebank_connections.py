@@ -107,3 +107,11 @@ async def test_wait_for_slot_releases_on_exit(mock_redis):
     async with wait_for_movebank_slot("u", wait_seconds=45):
         pass
     assert mock_redis.zrem.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_slot_ceiling_never_exceeds_max_connections(mocker, mock_redis):
+    mocker.patch("app.services.movebank_connections.settings.MOVEBANK_MAX_CONNECTIONS", 10)
+    async with movebank_slot("u", ceiling=20):
+        pass
+    assert mock_redis.eval.await_args.args[5] == 10  # ARGV[3]

@@ -4925,3 +4925,118 @@ async def test_reread_action_reports_busy_when_no_listing_slot(
         await action_reread_individuals(integration=integration, action_config=_reread_config())
     assert mock_state_store == {}
     assert not mock_schedule.force_due.called
+
+
+@pytest.mark.asyncio
+async def test_reread_leaves_a_request_the_operator_replaced_during_the_run(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    _seed_reread(mock_state_store, integration)
+    key = (str(integration.id), "reread_request", "111")
+    gen, calls = _ranged_events_generator([
+        _gps_event(300, "2026-12-03 10:00:00"), _gps_event(301, "2026-12-10 10:00:00")])
+    mock_movebank_client.get_individual_events_by_time = gen
+
+    async def _operator_queues_earlier_start(**kwargs):
+        mock_state_store[key] = {"from": "2026-11-01T00:00:00+00:00"}
+        return []
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", side_effect=_operator_queues_earlier_start)
+
+    result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    # The run stops after the window it was sending; the operator's request and
+    # the forced flag are untouched, so the next run starts from the new date.
+    assert result == {"reread": "in_progress", "observations_sent": 1}
+    assert len(calls) == 1
+    assert mock_state_store[key] == {"from": "2026-11-01T00:00:00+00:00"}
+    assert not mock_schedule.clear_forced.called
+    assert _recorded(mock_schedule) == ("reread_in_progress", True, None)
+
+
+@pytest.mark.asyncio
+async def test_reread_does_not_delete_a_request_replaced_during_its_last_window(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    _seed_reread(mock_state_store, integration, reread_from="2026-12-12T00:00:00+00:00")
+    key = (str(integration.id), "reread_request", "111")
+    gen, _ = _ranged_events_generator([_gps_event(300, "2026-12-13 10:00:00")])
+    mock_movebank_client.get_individual_events_by_time = gen
+
+    async def _operator_queues_earlier_start(**kwargs):
+        mock_state_store[key] = {"from": "2026-11-01T00:00:00+00:00"}
+        return []
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", side_effect=_operator_queues_earlier_start)
+
+    result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    assert result == {"reread": "in_progress", "observations_sent": 1}
+    assert mock_state_store[key] == {"from": "2026-11-01T00:00:00+00:00"}
+    assert not mock_schedule.clear_forced.called
+
+
+@pytest.mark.asyncio
+async def test_reread_saves_a_reduced_window_with_its_progress(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    mocker.patch("app.actions.handlers.settings.MAX_RECORDS_PER_PULL_WINDOW", 1)
+    mocker.patch("app.actions.handlers.MAXIMUM_RECORDS_PER_INDIVIDUAL", 1)
+    _seed_reread(mock_state_store, integration)
+    gen, calls = _ranged_events_generator([
+        _gps_event(300, "2026-12-01 10:00:00"), _gps_event(301, "2026-12-04 10:00:00")])
+    mock_movebank_client.get_individual_events_by_time = gen
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    # 5 days was over the cap; the 2.5-day window that replaced it is kept in the
+    # request so the next run does not start from 5 days again.
+    assert result == {"reread": "in_progress", "observations_sent": 1}
+    assert mock_state_store[(str(integration.id), "reread_request", "111")] == {
+        "from": "2026-12-03T12:00:00+00:00", "window_seconds": 216000.0}
+
+
+@pytest.mark.asyncio
+async def test_reread_starts_from_a_saved_reduced_window(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    _seed_reread(mock_state_store, integration)
+    mock_state_store[(str(integration.id), "reread_request", "111")]["window_seconds"] = 86400
+    gen, calls = _ranged_events_generator([_gps_event(300, "2026-12-01 10:00:00")])
+    mock_movebank_client.get_individual_events_by_time = gen
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    assert calls[0]["timestamp_end"] - calls[0]["timestamp_start"] == timedelta(days=1)
+
+
+@pytest.mark.asyncio
+async def test_reread_that_sends_nothing_keeps_the_waiting_mark(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    # No time budget at all: the run ends before any window is read.
+    mocker.patch("app.actions.handlers.settings.MAX_ACTION_EXECUTION_TIME", 0)
+    _seed_reread(mock_state_store, integration)
+    gen, calls = _ranged_events_generator([_gps_event(300, "2026-12-03 10:00:00")])
+    mock_movebank_client.get_individual_events_by_time = gen
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    assert result == {"reread": "in_progress", "observations_sent": 0}
+    assert calls == []
+    assert _recorded(mock_schedule) == ("reread_in_progress", False, None)
+    assert mock_state_store[(str(integration.id), "reread_request", "111")] == {"from": "2026-12-01T00:00:00+00:00"}
+
+
+@pytest.mark.asyncio
+async def test_reread_action_keeps_a_reduced_window_when_it_moves_the_start_earlier(
+        integration, mock_auth_config, reread_listing, mock_state_store, mock_schedule
+):
+    from app.actions.handlers import action_reread_individuals
+    mock_state_store[_reread_key(integration, "1")] = {"from": "2026-12-10T00:00:00+00:00", "window_seconds": 3600}
+
+    await action_reread_individuals(integration=integration, action_config=_reread_config())
+
+    assert mock_state_store[_reread_key(integration, "1")] == {
+        "from": "2026-12-01T00:00:00+00:00", "window_seconds": 3600}

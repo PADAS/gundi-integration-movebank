@@ -5,8 +5,9 @@ from app.settings.base import env
 # Movebank username (Movebank documents ~31 simultaneous connections per user).
 MOVEBANK_MAX_CONNECTIONS = env.int("MOVEBANK_MAX_CONNECTIONS", 25)
 # Ceiling for per-bird pulls, below MOVEBANK_MAX_CONNECTIONS so study listings
-# (which use the full budget) always have headroom.
-MOVEBANK_PULL_MAX_CONNECTIONS = env.int("MOVEBANK_PULL_MAX_CONNECTIONS", 20)
+# (which use the full budget) always have headroom. Never above
+# MOVEBANK_MAX_CONNECTIONS: lowering the shared budget lowers this one too.
+MOVEBANK_PULL_MAX_CONNECTIONS = min(env.int("MOVEBANK_PULL_MAX_CONNECTIONS", 20), MOVEBANK_MAX_CONNECTIONS)
 # How long a study-level listing waits for a free connection slot before giving up.
 STUDY_LISTING_SLOT_WAIT_SECONDS = env.int("STUDY_LISTING_SLOT_WAIT_SECONDS", 45)
 # How long a study's attribute list is cached in Redis. This list is study

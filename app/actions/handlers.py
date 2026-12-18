@@ -918,6 +918,26 @@ async def _clear_reread(integration_id: str, individual_id: str) -> None:
     await movebank_schedule.clear_forced(integration_id, individual_id)
 
 
+async def _save_reread_progress(integration_id: str, individual_id: str, expected_from, request: Optional[dict]) -> bool:
+    """Write a running re-read's progress (or, with `request` None, finish it),
+    unless the stored request is no longer the one this run is working on.
+
+    An operator can queue an earlier start while a run is waiting on Movebank or
+    Gundi. The run must not then overwrite that request with its own progress,
+    or delete it: the stored request is read again here and left alone when its
+    `from` is not the value this run last saw. Returns False in that case. The
+    check and the write are two steps, so a request written in the instant
+    between them can still be lost; the state store offers no compare-and-set."""
+    current = await state_manager.get_state(integration_id, REREAD_STATE_ACTION_ID, source_id=individual_id)
+    if not isinstance(current, dict) or current.get("from") != expected_from:
+        return False
+    if request is None:
+        await _clear_reread(integration_id, individual_id)
+    else:
+        await state_manager.set_state(integration_id, REREAD_STATE_ACTION_ID, request, source_id=individual_id)
+    return True
+
+
 async def _run_reread(integration, action_config: PullEventsForIndividualConfig, request: dict, *,
                       sensor_type_ids: list, finish, log_reference: str) -> Optional[dict]:
     """Carry out an operator-queued re-read for one individual: fetch each sensor
@@ -925,7 +945,10 @@ async def _run_reread(integration, action_config: PullEventsForIndividualConfig,
     none), with no event-id filter, and send it. A sensor whose cursor is at or
     before `from` has nothing to re-read and is skipped. Records already delivered
     are re-sent on purpose; Gundi drops them as duplicates. Progress is saved in
-    the request after every window.
+    the request after every window, together with a window size that had to be
+    reduced, so a later run does not start again from a window that is too big.
+    A request the operator replaced while this run was working is left alone and
+    picked up by the next run.
 
     Never writes IndividualState, so the pull cursors do not move. Every exit
     records its outcome through `finish`; an unexpected error propagates to the
@@ -965,6 +988,23 @@ async def _run_reread(integration, action_config: PullEventsForIndividualConfig,
     if cursor_state is not None and cursor_state.window_seconds:
         window = min(window, timedelta(seconds=cursor_state.window_seconds))
     min_window = timedelta(seconds=settings.MIN_BACKFILL_WINDOW_SECONDS)
+    # A window an earlier run of this re-read had to reduce.
+    reduced_seconds = request.get("window_seconds")
+    if isinstance(reduced_seconds, (int, float)) and not isinstance(reduced_seconds, bool) and reduced_seconds > 0:
+        window = max(min_window, min(window, timedelta(seconds=reduced_seconds)))
+    else:
+        reduced_seconds = None
+    # The stored request's `from` as this run last saw or wrote it.
+    request_from = request.get("from")
+    windows_sent = 0
+    replaced = False
+
+    def progress_request() -> dict:
+        saved = {"from": window_start.isoformat()}
+        if reduced_seconds is not None:
+            saved["window_seconds"] = reduced_seconds
+        return saved
+
     logger.info(
         f"Re-reading {log_reference} from {window_start.isoformat()} to "
         + ", ".join(f"{stop.isoformat()} (sensor {stid})" for stid, stop in sensor_stop.items()) + ".")
@@ -1018,22 +1058,39 @@ async def _run_reread(integration, action_config: PullEventsForIndividualConfig,
             ]
             if len(observations) > settings.MAX_RECORDS_PER_PULL_WINDOW and window > min_window:
                 window = max(min_window, window / 2)
+                reduced_seconds = window.total_seconds()
                 logger.info(
                     f"Re-read window for {log_reference} over cap ({len(observations)} > "
                     f"{settings.MAX_RECORDS_PER_PULL_WINDOW}); halved to {window.total_seconds():.0f}s, retrying"
                 )
+                # Saved now: if the time budget ends before a window is sent, the
+                # next run must not start again from the window that was too big.
+                if not await _save_reread_progress(integration_id, ind.id, request_from, progress_request()):
+                    replaced = True
+                    break
+                request_from = window_start.isoformat()
                 continue
 
             for batch in chunks(observations, settings.OBSERVATIONS_BATCH_SIZE):
                 await send_observations_to_gundi(observations=batch, integration_id=integration_id)
             observations_sent += len(observations)
+            windows_sent += 1
             window_start = window_end
-            if window_start >= stop_at:
-                await _clear_reread(integration_id, ind.id)
-            else:
-                await state_manager.set_state(
-                    integration_id, REREAD_STATE_ACTION_ID, {"from": window_start.isoformat()}, source_id=ind.id)
+            done = window_start >= stop_at
+            if not await _save_reread_progress(
+                    integration_id, ind.id, request_from, None if done else progress_request()):
+                replaced = True
+                break
+            request_from = window_start.isoformat()
 
+    if replaced:
+        # The operator queued another start while this run was working. Their
+        # request and the forced flag are untouched; the next run carries it out.
+        logger.info(
+            f"Re-read request for {log_reference} changed during the run; "
+            f"the new request starts on the next run ({observations_sent} observations sent this run).")
+        return await finish({"reread": "in_progress", "observations_sent": observations_sent},
+                            movebank_schedule.REREAD, clear_waiting=windows_sent > 0)
     if window_start >= stop_at:
         logger.info(f"Re-read finished for {log_reference}: {observations_sent} observations sent.")
         return await finish({"reread": "done", "observations_sent": observations_sent},
@@ -1042,8 +1099,10 @@ async def _run_reread(integration, action_config: PullEventsForIndividualConfig,
         f"Re-read of {log_reference} continues next run from {window_start.isoformat()} "
         f"({observations_sent} observations sent this run)."
     )
+    # The waiting mark is cleared only when a window went out: a re-read that
+    # keeps running out of time without sending anything must show up as overdue.
     return await finish({"reread": "in_progress", "observations_sent": observations_sent},
-                        movebank_schedule.REREAD, clear_waiting=True)
+                        movebank_schedule.REREAD, clear_waiting=windows_sent > 0)
 
 
 def _reread_start(value: str) -> datetime:
@@ -1091,8 +1150,11 @@ async def action_reread_individuals(integration, action_config: RereadIndividual
         if existing_from is not None and existing_from <= start:
             unchanged.append(individual_id)
             continue
-        await state_manager.set_state(
-            integration_id, REREAD_STATE_ACTION_ID, {"from": start.isoformat()}, source_id=individual_id)
+        new_request = {"from": start.isoformat()}
+        if existing and existing.get("window_seconds"):
+            # Keep a window size a running re-read already had to reduce for this bird.
+            new_request["window_seconds"] = existing["window_seconds"]
+        await state_manager.set_state(integration_id, REREAD_STATE_ACTION_ID, new_request, source_id=individual_id)
         queued.append(individual_id)
     if queued:
         await movebank_schedule.force_due(integration_id, queued)

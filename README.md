@@ -65,7 +65,8 @@ This is Gundi's integration for pulling data from Movebank Studies.
 - `MOVEBANK_MAX_CONNECTIONS` (default 25) — shared per-username Movebank
   connection ceiling (Movebank allows ~31).
 - `MOVEBANK_PULL_MAX_CONNECTIONS` (default 20) — lower ceiling for per-bird
-  pulls, leaving headroom below the shared ceiling for study listings.
+  pulls, leaving headroom below the shared ceiling for study listings. A value
+  above `MOVEBANK_MAX_CONNECTIONS` is cut down to it.
 - `STUDY_LISTING_SLOT_WAIT_SECONDS` (default 45) — how long a study listing
   waits for a free connection slot before giving up.
 - `ACCESSORY_SETTLING_HOURS` (default 12) — how far back accessory-measurements
