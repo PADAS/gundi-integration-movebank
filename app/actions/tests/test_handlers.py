@@ -1,3 +1,4 @@
+import json
 import time
 import asyncio
 import asyncio
@@ -4326,3 +4327,336 @@ def test_type_description_defaults_to_the_portal_text():
     from app import settings
 
     assert settings.INTEGRATION_TYPE_DESCRIPTION == "Two-way exchange of animal tracking data with Movebank studies."
+
+
+# ---------------------------------------------------------------- re-read
+
+def test_reread_action_is_registered_and_not_owned_elsewhere():
+    from app.actions.configurations import RereadIndividualsConfig
+    from app.actions.core import discover_actions
+    actions = discover_actions("app.actions.handlers", "action_")
+    assert "reread_individuals" in actions
+    assert actions["reread_individuals"][1] is RereadIndividualsConfig
+    assert "reread_individuals" not in ("permissions", "push_observations")
+
+
+def _reread_config(individual_ids=("1",), start="2026-12-01"):
+    from app.actions.configurations import RereadIndividualsConfig
+    return RereadIndividualsConfig(study_id="12345", individual_ids=list(individual_ids), start=start)
+
+
+@pytest.fixture
+def reread_listing(mock_movebank_client):
+    mock_movebank_client.get_individuals_by_study = AsyncMock(
+        return_value=[{**INDIVIDUAL_ROW, "id": "1"}, {**INDIVIDUAL_ROW, "id": "2"}])
+    return mock_movebank_client
+
+
+def _reread_key(integration, individual_id):
+    return (str(integration.id), "reread_request", individual_id)
+
+
+@pytest.mark.asyncio
+async def test_reread_queues_request_and_forces_due(
+        integration, mock_auth_config, reread_listing, mock_state_store, mock_schedule
+):
+    from app.actions.handlers import action_reread_individuals
+    result = await action_reread_individuals(integration=integration, action_config=_reread_config())
+
+    assert result == {"queued": ["1"], "unchanged": [], "unknown_individual_ids": []}
+    assert mock_state_store[_reread_key(integration, "1")] == {"from": "2026-12-01T00:00:00+00:00"}
+    mock_schedule.force_due.assert_awaited_once_with(str(integration.id), ["1"])
+    assert not reread_listing.get_individual_events_by_time.called
+
+
+@pytest.mark.asyncio
+async def test_reread_lists_the_study_under_a_listing_slot(
+        integration, mock_auth_config, reread_listing, mock_state_store, mocker
+):
+    from contextlib import asynccontextmanager
+    from app.actions.handlers import action_reread_individuals
+    calls = []
+
+    @asynccontextmanager
+    async def _slot(username, **kwargs):
+        calls.append(kwargs)
+        yield
+    mocker.patch("app.actions.handlers.wait_for_movebank_slot", _slot)
+
+    await action_reread_individuals(integration=integration, action_config=_reread_config())
+
+    assert calls == [{"wait_seconds": 45}]
+    reread_listing.get_individuals_by_study.assert_awaited_once_with(study_id="12345")
+
+
+@pytest.mark.asyncio
+async def test_reread_ignores_unknown_individual(
+        integration, mock_auth_config, reread_listing, mock_state_store, mock_schedule
+):
+    from app.actions.handlers import action_reread_individuals
+    result = await action_reread_individuals(
+        integration=integration, action_config=_reread_config(individual_ids=["1", "999"]))
+
+    assert result == {"queued": ["1"], "unchanged": [], "unknown_individual_ids": ["999"]}
+    assert _reread_key(integration, "999") not in mock_state_store
+    mock_schedule.force_due.assert_awaited_once_with(str(integration.id), ["1"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start", ["2999-01-01", "not-a-date"])
+async def test_reread_rejects_future_start(
+        integration, mock_auth_config, reread_listing, mock_state_store, mock_schedule, start
+):
+    from app.actions.handlers import action_reread_individuals
+    with pytest.raises(ValueError, match="start"):
+        await action_reread_individuals(integration=integration, action_config=_reread_config(start=start))
+
+    assert mock_state_store == {}
+    assert not mock_schedule.force_due.called
+    assert not reread_listing.get_individuals_by_study.called
+
+
+@pytest.mark.asyncio
+async def test_reread_keeps_earlier_existing_request(
+        integration, mock_auth_config, reread_listing, mock_state_store, mock_schedule
+):
+    from app.actions.handlers import action_reread_individuals
+    mock_state_store[_reread_key(integration, "1")] = {"from": "2026-11-15T00:00:00+00:00"}
+
+    result = await action_reread_individuals(integration=integration, action_config=_reread_config())
+
+    assert result == {"queued": [], "unchanged": ["1"], "unknown_individual_ids": []}
+    assert mock_state_store[_reread_key(integration, "1")] == {"from": "2026-11-15T00:00:00+00:00"}
+    assert not mock_schedule.force_due.called
+
+
+@pytest.mark.asyncio
+async def test_reread_replaces_later_existing_request(
+        integration, mock_auth_config, reread_listing, mock_state_store, mock_schedule
+):
+    from app.actions.handlers import action_reread_individuals
+    mock_state_store[_reread_key(integration, "1")] = {"from": "2026-12-05T00:00:00+00:00"}
+
+    result = await action_reread_individuals(integration=integration, action_config=_reread_config())
+
+    assert result == {"queued": ["1"], "unchanged": [], "unknown_individual_ids": []}
+    assert mock_state_store[_reread_key(integration, "1")] == {"from": "2026-12-01T00:00:00+00:00"}
+    mock_schedule.force_due.assert_awaited_once_with(str(integration.id), ["1"])
+
+
+REREAD_CURSOR_TS = datetime(2026, 12, 14, 15, tzinfo=timezone.utc)
+
+
+def _seed_reread(mock_state_store, integration, reread_from="2026-12-01T00:00:00+00:00"):
+    """A pending re-read for bird 111 and a GPS cursor at REREAD_CURSOR_TS."""
+    state = IndividualState(individual_id="111", study_id="12345")
+    state.update_sensor_state(653, REREAD_CURSOR_TS, 500)
+    cursor = json.loads(state.json())
+    mock_state_store[(str(integration.id), "pull_events_for_individual", "111")] = cursor
+    mock_state_store[(str(integration.id), "reread_request", "111")] = {"from": reread_from}
+    return cursor
+
+
+def _ranged_events_generator(events):
+    """Yields the given events whose timestamp falls in the requested range,
+    and records each call's kwargs."""
+    calls = []
+
+    async def _gen(**kwargs):
+        calls.append(kwargs)
+        for event in events:
+            ts = datetime.fromisoformat(event["timestamp"]).replace(tzinfo=timezone.utc)
+            if kwargs["timestamp_start"] <= ts < kwargs["timestamp_end"]:
+                yield event
+    return _gen, calls
+
+
+@pytest.mark.asyncio
+async def test_pull_runs_pending_reread_instead_of_normal_pull(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    cursor = _seed_reread(mock_state_store, integration)
+    gen, calls = _ranged_events_generator([
+        _gps_event(300, "2026-12-03 10:00:00"), _gps_event(301, "2026-12-10 10:00:00")])
+    mock_movebank_client.get_individual_events_by_time = gen
+    mock_send = mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    assert result == {"reread": "done", "observations_sent": 2}
+    assert calls[0]["timestamp_start"] == datetime(2026, 12, 1, tzinfo=timezone.utc)
+    assert all(c["minimum_event_id"] == 1 for c in calls)
+    assert all(c["timestamp_end"] <= REREAD_CURSOR_TS for c in calls)
+    assert calls[-1]["timestamp_end"] == REREAD_CURSOR_TS
+    sent = [obs for call in mock_send.await_args_list for obs in call.kwargs["observations"]]
+    assert len(sent) == 2
+    # The cursor state is never written; the request is gone and the bird un-forced.
+    assert mock_state_store[(str(integration.id), "pull_events_for_individual", "111")] == cursor
+    assert not any(c.args[1] == "pull_events_for_individual"
+                   for c in mock_state_store_set_calls(mocker))
+    assert (str(integration.id), "reread_request", "111") not in mock_state_store
+    mock_schedule.clear_forced.assert_awaited_once_with(str(integration.id), "111")
+    assert _recorded(mock_schedule) == ("fetched", True, None)
+
+
+def mock_state_store_set_calls(mocker):
+    from app.actions import handlers
+    return handlers.state_manager.set_state.await_args_list
+
+
+@pytest.mark.asyncio
+async def test_reread_saves_progress_when_record_cap_is_hit(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    mocker.patch("app.actions.handlers.MAXIMUM_RECORDS_PER_INDIVIDUAL", 1)
+    _seed_reread(mock_state_store, integration)
+    gen, calls = _ranged_events_generator([
+        _gps_event(300, "2026-12-03 10:00:00"), _gps_event(301, "2026-12-10 10:00:00")])
+    mock_movebank_client.get_individual_events_by_time = gen
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    assert result == {"reread": "in_progress", "observations_sent": 1}
+    assert len(calls) == 1
+    # One 5-day window was read; the next run resumes after it.
+    assert mock_state_store[(str(integration.id), "reread_request", "111")] == {
+        "from": "2026-12-06T00:00:00+00:00"}
+    assert not mock_schedule.clear_forced.called
+    assert _recorded(mock_schedule) == ("reread_in_progress", True, None)
+
+
+@pytest.mark.asyncio
+async def test_reread_overrides_not_due_guard(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    from app.services.movebank_schedule import BirdSchedule
+    mock_schedule.read_bird.return_value = (BirdSchedule(due_at=time.time() + 3600, events_seen=120), True)
+    _seed_reread(mock_state_store, integration)
+    gen, calls = _ranged_events_generator([_gps_event(300, "2026-12-03 10:00:00")])
+    mock_movebank_client.get_individual_events_by_time = gen
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    result = await action_pull_events_for_individual(
+        integration=integration, action_config=_sub_action_config(number_of_events_at_trigger=120))
+
+    assert result == {"reread": "done", "observations_sent": 1}
+
+
+@pytest.mark.asyncio
+async def test_reread_keeps_request_when_no_slot(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    from app.services.movebank_connections import NoConnectionSlot
+
+    def _raise(*a, **k):
+        raise NoConnectionSlot("full")
+    mocker.patch("app.actions.handlers.movebank_slot", _raise)
+    _seed_reread(mock_state_store, integration)
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    assert result["skipped"] == "no_connection_slot"
+    assert mock_state_store[(str(integration.id), "reread_request", "111")] == {
+        "from": "2026-12-01T00:00:00+00:00"}
+    assert not mock_schedule.clear_forced.called
+    assert _recorded(mock_schedule) == ("no_slot", False, None)
+
+
+@pytest.mark.asyncio
+async def test_reread_rate_limited_keeps_progress(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    from movebank_client.errors import MBRateLimitError
+    _seed_reread(mock_state_store, integration)
+    count = {"n": 0}
+
+    async def _gen(**kwargs):
+        count["n"] += 1
+        if count["n"] > 1:
+            raise MBRateLimitError("Rate limit retries exhausted")
+        yield _gps_event(300, "2026-12-03 10:00:00")
+    mock_movebank_client.get_individual_events_by_time = _gen
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    assert result["skipped"] == "rate_limited"
+    assert result["observations_sent"] == 1
+    assert mock_state_store[(str(integration.id), "reread_request", "111")] == {
+        "from": "2026-12-06T00:00:00+00:00"}
+    assert _recorded(mock_schedule) == ("rate_limited", False, None)
+
+
+@pytest.mark.asyncio
+async def test_reread_error_records_error_and_keeps_request(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    _seed_reread(mock_state_store, integration)
+    gen, _ = _ranged_events_generator([_gps_event(300, "2026-12-03 10:00:00")])
+    mock_movebank_client.get_individual_events_by_time = gen
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(side_effect=RuntimeError("boom")))
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    assert mock_state_store[(str(integration.id), "reread_request", "111")] == {
+        "from": "2026-12-01T00:00:00+00:00"}
+    assert _recorded(mock_schedule) == ("error", False, None)
+
+
+@pytest.mark.asyncio
+async def test_reread_halves_an_overfull_window_before_sending(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    mocker.patch("app.actions.handlers.settings.MAX_RECORDS_PER_PULL_WINDOW", 1)
+    cursor = _seed_reread(mock_state_store, integration)
+    gen, calls = _ranged_events_generator([
+        _gps_event(300, "2026-12-01 10:00:00"), _gps_event(301, "2026-12-04 10:00:00")])
+    mock_movebank_client.get_individual_events_by_time = gen
+    mock_send = mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    assert result == {"reread": "done", "observations_sent": 2}
+    # 5 days held both events: dropped, retried at 2.5 days.
+    assert calls[0]["timestamp_end"] - calls[0]["timestamp_start"] == timedelta(days=5)
+    assert calls[1]["timestamp_end"] - calls[1]["timestamp_start"] == timedelta(days=2.5)
+    assert sum(len(c.kwargs["observations"]) for c in mock_send.await_args_list) == 2
+    assert mock_state_store[(str(integration.id), "pull_events_for_individual", "111")] == cursor
+
+
+@pytest.mark.asyncio
+async def test_reread_with_nothing_left_continues_with_the_normal_pull(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    _seed_reread(mock_state_store, integration, reread_from="2026-12-15T00:00:00+00:00")
+    mock_movebank_client.get_individual_events_by_time = make_events_generator([])
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    assert "reread" not in result
+    assert (str(integration.id), "reread_request", "111") not in mock_state_store
+    mock_schedule.clear_forced.assert_awaited_once_with(str(integration.id), "111")
+    assert _recorded(mock_schedule)[0] == "nothing_new"
+
+
+@pytest.mark.asyncio
+async def test_reread_without_a_cursor_reads_up_to_now(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    reread_from = datetime.now(tz=timezone.utc) - timedelta(days=2)
+    mock_state_store[(str(integration.id), "reread_request", "111")] = {"from": reread_from.isoformat()}
+    gen, calls = _ranged_events_generator([])
+    mock_movebank_client.get_individual_events_by_time = gen
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    before = datetime.now(tz=timezone.utc)
+    result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    assert result == {"reread": "done", "observations_sent": 0}
+    assert len(calls) == 1
+    assert calls[0]["timestamp_end"] >= before
+    assert (str(integration.id), "pull_events_for_individual", "111") not in mock_state_store

@@ -30,6 +30,21 @@ This is Gundi's integration for pulling data from Movebank Studies.
   Movebank connection semaphore, sends to Gundi, and on completion hands the
   full `(timestamp, event_id)` cursor to `pull_events_for_individual` so
   steady-state collection continues without a gap or duplicates.
+- **reread_individuals** (executable) — operator action to refill gaps that
+  neither the regular pull (which moves forward from its cursor) nor the
+  backfill (which only fills history before the pull's first coverage) can
+  reach. Config: `study_id`, `individual_ids` (1 to 50) and `start` (a past
+  date, UTC). For each listed individual it queues a re-read request from
+  `start` and forces the individual due; individual IDs not in the study come
+  back as `unknown_individual_ids`, and an individual that already has a
+  request from an earlier or equal date keeps it. Nothing is fetched by the
+  action itself: the individual's next `pull_events_for_individual` run
+  re-reads from `start` up to its earliest sensor cursor (or now, if it has
+  none) with no event-id filter, instead of pulling forward. Progress is saved
+  after every window, so a re-read too big for one run continues on the
+  following runs; the pull cursors are never changed, and normal pulling
+  resumes once the re-read is done. Records already delivered in the range are
+  sent again on purpose; Gundi is expected to drop them as duplicates.
 - **list_studies** and **list_individuals** (reference, called by the portal) —
   feed the searchable pickers on the Study ID and Individual IDs form fields,
   so an operator can search by name instead of typing IDs. `list_studies`

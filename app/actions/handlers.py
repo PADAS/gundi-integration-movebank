@@ -30,6 +30,7 @@ from app.actions.configurations import (
     ListStudiesQuery,
     PullObservationsConfig,
     PullEventsForIndividualConfig,
+    RereadIndividualsConfig,
 )
 from app.actions import reference_data
 from app.actions.transform import _ensure_utc, build_observation, chunks
@@ -54,6 +55,9 @@ MAXIMUM_RECORDS_PER_INDIVIDUAL = 2000
 DEFAULT_BATCH_WINDOW = timedelta(days=5)
 
 CURSOR_STATE_ACTION_ID = "pull_events_for_individual"
+# Per-individual pending re-read, {"from": "<ISO 8601 UTC>"}: the next pull of that
+# individual re-reads [from, its earliest sensor cursor) instead of pulling forward.
+REREAD_STATE_ACTION_ID = "reread_request"
 
 BACKFILL_ACTION_ID = "backfill_events_for_individual"
 BACKFILL_WATERMARK_ACTION_ID = "backfill_watermark"
@@ -567,6 +571,15 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
             logger.info(f"Skip Movebank {log_reference} — no supported sensor types in '{ind.sensor_type_ids}'.")
             return await finish({"skipped": "no_supported_sensors"}, movebank_schedule.NOT_PULLABLE, clear_waiting=True)
 
+        # An operator-queued re-read takes this whole run (a forced bird is always due).
+        reread_request = await state_manager.get_state(integration_id, REREAD_STATE_ACTION_ID, source_id=ind.id)
+        if reread_request:
+            reread_result = await _run_reread(
+                integration, action_config, reread_request,
+                sensor_type_ids=sensor_type_ids, finish=finish, log_reference=log_reference)
+            if reread_result is not None:
+                return reread_result
+
         saved_state = await state_manager.get_state(integration_id, CURSOR_STATE_ACTION_ID, source_id=ind.id)
         try:
             individual_state = IndividualState.parse_obj(saved_state) if saved_state else None
@@ -840,6 +853,190 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
         if not recorded:
             await finish(None, movebank_schedule.ERROR, clear_waiting=False)
         raise
+
+
+def _parse_utc(value) -> Optional[datetime]:
+    """A UTC datetime from a stored or typed date, or None when it does not parse."""
+    try:
+        return _ensure_utc(parse_date(value))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+async def _clear_reread(integration_id: str, individual_id: str) -> None:
+    """The re-read is finished (or there is nothing to re-read): drop the request
+    and stop forcing the bird due."""
+    await state_manager.delete_state(integration_id, REREAD_STATE_ACTION_ID, source_id=individual_id)
+    await movebank_schedule.clear_forced(integration_id, individual_id)
+
+
+async def _run_reread(integration, action_config: PullEventsForIndividualConfig, request: dict, *,
+                      sensor_type_ids: list, finish, log_reference: str) -> Optional[dict]:
+    """Carry out an operator-queued re-read for one individual: fetch [from, stop_at)
+    again with no event-id filter and send it, where stop_at is the earliest saved
+    sensor cursor (or now). Records already delivered are re-sent on purpose; Gundi
+    drops them as duplicates. Progress is saved in the request after every window.
+
+    Never writes IndividualState, so the pull cursors do not move. Every exit
+    records its outcome through `finish`; an unexpected error propagates to the
+    caller, which records ERROR. Returns None when there is nothing to re-read
+    (the request is dropped and the caller continues with the normal pull)."""
+    ind = action_config.individual
+    integration_id = str(integration.id)
+    now = datetime.now(tz=timezone.utc)
+
+    saved_state = await state_manager.get_state(integration_id, CURSOR_STATE_ACTION_ID, source_id=ind.id)
+    try:
+        cursor_state = IndividualState.parse_obj(saved_state) if saved_state else None
+    except pydantic.ValidationError:
+        logger.warning(f"Unreadable cursor state for {log_reference}; re-reading up to now.")
+        cursor_state = None
+    cursors = []
+    if cursor_state is not None:
+        cursors = [_ensure_utc(ts) for stid in sensor_type_ids
+                   if (ts := cursor_state.get_sensor_state(stid).latest_timestamp) is not None]
+    stop_at = min(cursors) if cursors else now
+
+    window_start = _parse_utc(request.get("from")) if isinstance(request, dict) else None
+    if window_start is None or window_start >= stop_at:
+        logger.info(f"Nothing to re-read for {log_reference} (request {request!r}); continuing with the pull.")
+        await _clear_reread(integration_id, ind.id)
+        return None
+
+    # The bird's usual window size, as in the steady-state pull.
+    window = _compute_batch_window(ind.number_of_events, (now - ind.timestamp_start).total_seconds())
+    if cursor_state is not None and cursor_state.window_seconds:
+        window = min(window, timedelta(seconds=cursor_state.window_seconds))
+    min_window = timedelta(seconds=settings.MIN_BACKFILL_WINDOW_SECONDS)
+    logger.info(f"Re-reading {log_reference} from {window_start.isoformat()} to {stop_at.isoformat()}.")
+
+    device_name = _display_name(ind)
+    auth_config = client.get_auth_config(integration)
+    observations_sent = 0
+    deadline = time.monotonic() + 0.5 * settings.MAX_ACTION_EXECUTION_TIME
+    mb_client = client.MovebankClient(
+        base_url=integration.base_url,
+        username=auth_config.username,
+        password=auth_config.password.get_secret_value(),
+    )
+    async with mb_client as mb:
+        while (window_start < stop_at
+               and observations_sent < MAXIMUM_RECORDS_PER_INDIVIDUAL
+               and time.monotonic() < deadline):
+            window_end = min(window_start + window, stop_at)
+            events = []
+            try:
+                for sensor_type_id in sensor_type_ids:
+                    async with movebank_slot(auth_config.username, ceiling=settings.MOVEBANK_PULL_MAX_CONNECTIONS):
+                        async for event in mb.get_individual_events_by_time(
+                            study_id=action_config.study_id,
+                            individual_id=ind.id,
+                            timestamp_start=window_start,
+                            timestamp_end=window_end,
+                            sensor_type_ids=[sensor_type_id],
+                            minimum_event_id=1,
+                        ):
+                            events.append(event)
+            except NoConnectionSlot:
+                # The partial window is dropped; the request keeps the progress saved so far.
+                logger.warning(f"Re-read paused for {log_reference}: no Movebank connection slot")
+                return await finish(
+                    {"skipped": "no_connection_slot", "reread": "in_progress", "observations_sent": observations_sent},
+                    movebank_schedule.NO_SLOT, clear_waiting=False)
+            except MBRateLimitError:
+                logger.warning(f"Re-read paused for {log_reference}: rate limited by Movebank")
+                return await finish(
+                    {"skipped": "rate_limited", "reread": "in_progress", "observations_sent": observations_sent},
+                    movebank_schedule.RATE_LIMITED, clear_waiting=False)
+
+            observations = [
+                obs for event in events
+                if (obs := build_observation(
+                    event=event, device_name=device_name, subject_type=action_config.subject_type
+                )) is not None
+            ]
+            if len(observations) > settings.MAX_RECORDS_PER_PULL_WINDOW and window > min_window:
+                window = max(min_window, window / 2)
+                logger.info(
+                    f"Re-read window for {log_reference} over cap ({len(observations)} > "
+                    f"{settings.MAX_RECORDS_PER_PULL_WINDOW}); halved to {window.total_seconds():.0f}s, retrying"
+                )
+                continue
+
+            for batch in chunks(observations, settings.OBSERVATIONS_BATCH_SIZE):
+                await send_observations_to_gundi(observations=batch, integration_id=integration_id)
+            observations_sent += len(observations)
+            window_start = window_end
+            if window_start >= stop_at:
+                await _clear_reread(integration_id, ind.id)
+            else:
+                await state_manager.set_state(
+                    integration_id, REREAD_STATE_ACTION_ID, {"from": window_start.isoformat()}, source_id=ind.id)
+
+    if window_start >= stop_at:
+        logger.info(f"Re-read finished for {log_reference}: {observations_sent} observations sent.")
+        return await finish({"reread": "done", "observations_sent": observations_sent},
+                            movebank_schedule.FETCHED, clear_waiting=True, events_seen=None)
+    logger.info(
+        f"Re-read of {log_reference} continues next run from {window_start.isoformat()} "
+        f"({observations_sent} observations sent this run)."
+    )
+    return await finish({"reread": "in_progress", "observations_sent": observations_sent},
+                        movebank_schedule.REREAD, clear_waiting=True)
+
+
+def _reread_start(value: str) -> datetime:
+    """The operator's re-read start as a UTC datetime; it must be a date in the past."""
+    start = _parse_utc(value)
+    if start is None:
+        raise ValueError(f"start must be a date such as 2026-12-01, got {value!r}")
+    if start >= datetime.now(tz=timezone.utc):
+        raise ValueError(f"start must be in the past, got {value!r}")
+    return start
+
+
+@action_title("(4) Re-read Movebank Data for Individuals")
+@activity_logger()
+async def action_reread_individuals(integration, action_config: RereadIndividualsConfig):
+    """Queue a re-read from `start` for each listed individual and force it due.
+    Nothing is fetched here: each individual's next pull carries out its re-read
+    (see _run_reread). A queued request is only replaced by an earlier start."""
+    integration_id = str(integration.id)
+    start = _reread_start(action_config.start)
+
+    auth_config = client.get_auth_config(integration)
+    mb_client = client.MovebankClient(
+        base_url=integration.base_url,
+        username=auth_config.username,
+        password=auth_config.password.get_secret_value(),
+    )
+    async with mb_client as mb:
+        async with wait_for_movebank_slot(
+                auth_config.username, wait_seconds=settings.STUDY_LISTING_SLOT_WAIT_SECONDS):
+            individual_rows = await mb.get_individuals_by_study(study_id=action_config.study_id)
+    listed = {ind.id for ind in generate_individuals(individual_rows)}
+
+    queued, unchanged, unknown = [], [], []
+    for individual_id in dict.fromkeys(action_config.individual_ids):
+        if individual_id not in listed:
+            unknown.append(individual_id)
+            continue
+        existing = await state_manager.get_state(integration_id, REREAD_STATE_ACTION_ID, source_id=individual_id)
+        existing_from = _parse_utc(existing.get("from")) if existing else None
+        if existing_from is not None and existing_from <= start:
+            unchanged.append(individual_id)
+            continue
+        await state_manager.set_state(
+            integration_id, REREAD_STATE_ACTION_ID, {"from": start.isoformat()}, source_id=individual_id)
+        queued.append(individual_id)
+    if queued:
+        await movebank_schedule.force_due(integration_id, queued)
+
+    logger.info(
+        f"Re-read from {start.isoformat()} for study {action_config.study_id}: queued {queued}, "
+        f"unchanged {unchanged}, unknown {unknown}"
+    )
+    return {"queued": queued, "unchanged": unchanged, "unknown_individual_ids": unknown}
 
 
 def _backfill_dry_run_report(job_id, action_config, individuals, ranges, queued, skipped_existing, now) -> dict:

@@ -112,6 +112,25 @@ class PullEventsForIndividualConfig(InternalActionConfiguration):
     _subject_type = validator("subject_type", pre=True, allow_reuse=True)(_blank_subject_type_is_the_default)
 
 
+def _with_study_and_individual_pickers(base: dict) -> dict:
+    """Study and individuals are searchable pickers. The individuals
+    lookup is scoped to the study chosen above it: '../study_id' climbs
+    from the individual_ids array to the root config, and the portal
+    holds the fetch until a study is set."""
+    base["study_id"] = {**base.get("study_id", {}), "gundi:reference": _study_reference()}
+    individual_ids = base.get("individual_ids", {})
+    base["individual_ids"] = {**individual_ids, "items": {
+        **individual_ids.get("items", {}),
+        "gundi:reference": _reference(
+            "list_individuals",
+            params={"study_id": {"$data": "../study_id"}},
+            search=_SEARCH,
+            resolve=_RESOLVE,
+        ),
+    }}
+    return base
+
+
 # Executable, NOT scheduled — must not subclass PullActionConfiguration
 # (that would register it for type-wide scheduling).
 class BackfillConfig(GenericActionConfiguration, ExecutableActionMixin):
@@ -161,23 +180,7 @@ class BackfillConfig(GenericActionConfiguration, ExecutableActionMixin):
 
     @classmethod
     def ui_schema(cls, *args, **kwargs):
-        """Study and individuals are searchable pickers. The individuals
-        lookup is scoped to the study chosen above it: '../study_id' climbs
-        from the individual_ids array to the root config, and the portal
-        holds the fetch until a study is set."""
-        base = super().ui_schema(*args, **kwargs)
-        base["study_id"] = {**base.get("study_id", {}), "gundi:reference": _study_reference()}
-        individual_ids = base.get("individual_ids", {})
-        base["individual_ids"] = {**individual_ids, "items": {
-            **individual_ids.get("items", {}),
-            "gundi:reference": _reference(
-                "list_individuals",
-                params={"study_id": {"$data": "../study_id"}},
-                search=_SEARCH,
-                resolve=_RESOLVE,
-            ),
-        }}
-        return base
+        return _with_study_and_individual_pickers(super().ui_schema(*args, **kwargs))
 
     @validator("individual_ids")
     def _canonical_individual_ids(cls, value):
@@ -208,6 +211,30 @@ class BackfillConfig(GenericActionConfiguration, ExecutableActionMixin):
         except (ValueError, OverflowError, TypeError):
             raise ValueError("start must be a date (e.g. 2024-01-01) or 'all'")
         return value
+
+
+# Executable, NOT scheduled — must not subclass PullActionConfiguration.
+class RereadIndividualsConfig(GenericActionConfiguration, ExecutableActionMixin):
+    """Re-read Movebank data from a date for listed individuals, on their next pull."""
+    study_id: str = Field(..., title="Movebank Study ID")
+    individual_ids: List[str] = Field(
+        ...,
+        title="Individual IDs",
+        description="The individuals to re-read (1 to 50).",
+        min_items=1,
+        max_items=50,
+    )
+    start: str = Field(
+        ...,
+        title="Start date",
+        description="Re-read each individual's data from this date (e.g. 2026-12-01, UTC) up to "
+                    "where its regular pull has reached. Records already delivered are sent again.",
+    )
+    ui_global_options = GlobalUISchemaOptions(order=["study_id", "individual_ids", "start"])
+
+    @classmethod
+    def ui_schema(cls, *args, **kwargs):
+        return _with_study_and_individual_pickers(super().ui_schema(*args, **kwargs))
 
 
 class BackfillEventsForIndividualConfig(InternalActionConfiguration):
