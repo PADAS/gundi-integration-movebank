@@ -71,6 +71,7 @@ def mock_schedule(mocker):
         ),
         record_outcome=mocker.patch(f"{target}.record_outcome", AsyncMock(return_value=None)),
         mark_waiting=mocker.patch(f"{target}.mark_waiting", AsyncMock(return_value=None)),
+        clear_waiting=mocker.patch(f"{target}.clear_waiting", AsyncMock(return_value=None)),
         force_due=mocker.patch(f"{target}.force_due", AsyncMock(return_value=None)),
         clear_forced=mocker.patch(f"{target}.clear_forced", AsyncMock(return_value=None)),
     )

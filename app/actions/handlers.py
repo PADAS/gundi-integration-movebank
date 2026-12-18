@@ -99,6 +99,26 @@ def _query_start_for_sensor(sensor_type_id: int, sensor_start: datetime, minimum
     return sensor_start
 
 
+def _keep_pulled_event(event: dict, sensor_start: datetime, minimum_event_id: int) -> bool:
+    """The steady-state pull's dedup rule for one fetched event. An event newer
+    than the sensor's timestamp cursor at query time (`sensor_start`) has never
+    been sent, so it is always kept, whatever its id: a late fix sent earlier
+    can lift the id cursor above fixes with newer timestamps that are still
+    unsent. At or before the cursor (the settling margin), only an id at or above
+    `minimum_event_id` is new. An unparseable timestamp falls back to the id rule.
+    Relies on Movebank giving a fix that arrives later a higher event id than
+    every fix already present."""
+    try:
+        if _ensure_utc(parse_date(event.get("timestamp"))) > _ensure_utc(sensor_start):
+            return True
+    except Exception:
+        pass
+    try:
+        return int(event.get("event_id")) >= minimum_event_id
+    except (TypeError, ValueError):
+        return False
+
+
 async def _cancel_fetch(task: "asyncio.Task") -> None:
     """Cancel an in-flight sensor fetch and wait for it to unwind (releasing
     its Movebank connection slot). The task's own CancelledError is expected;
@@ -535,6 +555,8 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
             entry, now=time.time(), number_of_events=events_at_trigger,
             forced=forced, schedule_enabled=settings.PULL_SCHEDULE_ENABLED):
         logger.info(f"Skipping individual {log_reference}: not due yet.")
+        # Not due means it was served recently: it is not waiting for a pull.
+        await movebank_schedule.clear_waiting(integration_id, ind.id)
         return {"skipped": "not_due"}
 
     recorded = False
@@ -551,12 +573,25 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
         )
         return result
 
+    async def not_pullable(result, reason):
+        """A bird that cannot be pulled cannot be re-read either: drop any queued
+        re-read and its forced flag, or it would be triggered on every tick."""
+        reread_request = await state_manager.get_state(integration_id, REREAD_STATE_ACTION_ID, source_id=ind.id)
+        if reread_request:
+            logger.warning(f"Dropped the queued re-read for {log_reference} ({reread_request!r}): {reason}.")
+            await _clear_reread(integration_id, ind.id)
+        elif forced:
+            await movebank_schedule.clear_forced(integration_id, ind.id)
+        # The listing count is stored so an unchanged count does not read as due.
+        return await finish(result, movebank_schedule.NOT_PULLABLE, clear_waiting=True,
+                            events_seen=events_at_trigger)
+
     # Every exit below records exactly one outcome; an unexpected error records
     # ERROR and propagates. Cancellation (BaseException) records nothing.
     try:
         if ind.timestamp_start is None:
             logger.info(f"Skip Movebank {log_reference} for no timestamp_start.")
-            return await finish({"skipped": "no_timestamp_start"}, movebank_schedule.NOT_PULLABLE, clear_waiting=True)
+            return await not_pullable({"skipped": "no_timestamp_start"}, "no timestamp_start")
 
         now = datetime.now(tz=timezone.utc)
         # Fetch up to NOW, NOT the individual's timestamp_end. Movebank's per-individual
@@ -569,7 +604,8 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
         sensor_type_ids = _supported_sensor_type_ids(ind)
         if not sensor_type_ids:
             logger.info(f"Skip Movebank {log_reference} — no supported sensor types in '{ind.sensor_type_ids}'.")
-            return await finish({"skipped": "no_supported_sensors"}, movebank_schedule.NOT_PULLABLE, clear_waiting=True)
+            return await not_pullable({"skipped": "no_supported_sensors"},
+                                      f"no supported sensor types in '{ind.sensor_type_ids}'")
 
         # An operator-queued re-read takes this whole run (a forced bird is always due).
         reread_request = await state_manager.get_state(integration_id, REREAD_STATE_ACTION_ID, source_id=ind.id)
@@ -579,6 +615,9 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
                 sensor_type_ids=sensor_type_ids, finish=finish, log_reference=log_reference)
             if reread_result is not None:
                 return reread_result
+        elif forced:
+            # Forced due with no request left (e.g. it was dropped): un-force, pull as usual.
+            await movebank_schedule.clear_forced(integration_id, ind.id)
 
         saved_state = await state_manager.get_state(integration_id, CURSOR_STATE_ACTION_ID, source_id=ind.id)
         try:
@@ -692,6 +731,7 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
                 events = []
                 sensor_event_counts = {}  # per-sensor counts for logging + the fetched-any check
                 window_interrupted = False
+                window_reads_gps_margin = False
                 window_started_at = now = None
                 for sensor_type_id in sensor_type_ids:
                     now = time.monotonic()
@@ -709,7 +749,9 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
                         query_start = _query_start_for_sensor(
                             sensor_type_id, sensor_start, minimum_event_ids[sensor_type_id], events_per_hour)
                         if sensor_type_id == gps_id:
-                            gps_margin_read = True
+                            # Counted as read only once this window is sent (below):
+                            # a discarded window must leave it for the retry.
+                            window_reads_gps_margin = True
                     if resume_from and query_start == sensor_start:
                         # A sensor that re-reads a settling margin keeps its full query,
                         # so late records below the resume point are still fetched
@@ -718,14 +760,18 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
                     count = 0
                     try:
                         async with movebank_slot(auth_config.username, ceiling=settings.MOVEBANK_PULL_MAX_CONNECTIONS):
+                            # The client's own event-id filter is off (0): _keep_pulled_event
+                            # applies it only at or before the timestamp cursor.
                             async for event in mb.get_individual_events_by_time(
                                 study_id=action_config.study_id,
                                 individual_id=ind.id,
                                 timestamp_start=query_start,
                                 timestamp_end=end_at,
                                 sensor_type_ids=[sensor_type_id],
-                                minimum_event_id=minimum_event_ids[sensor_type_id],
+                                minimum_event_id=0,
                             ):
+                                if not _keep_pulled_event(event, sensor_start, minimum_event_ids[sensor_type_id]):
+                                    continue
                                 events.append(event)  # single combined list; no per-sensor copy
                                 count += 1
                     except NoConnectionSlot:
@@ -803,6 +849,8 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
 
                 # Advance per-sensor cursors from what actually came back.
                 _advance_watermarks(individual_state, events, sensor_type_ids, sensor_type_timestamps, minimum_event_ids)
+                if window_reads_gps_margin:
+                    gps_margin_read = True
 
                 logger.info(
                     f"Processed Movebank data for {log_reference}: {len(observations)} observations, "
@@ -872,10 +920,12 @@ async def _clear_reread(integration_id: str, individual_id: str) -> None:
 
 async def _run_reread(integration, action_config: PullEventsForIndividualConfig, request: dict, *,
                       sensor_type_ids: list, finish, log_reference: str) -> Optional[dict]:
-    """Carry out an operator-queued re-read for one individual: fetch [from, stop_at)
-    again with no event-id filter and send it, where stop_at is the earliest saved
-    sensor cursor (or now). Records already delivered are re-sent on purpose; Gundi
-    drops them as duplicates. Progress is saved in the request after every window.
+    """Carry out an operator-queued re-read for one individual: fetch each sensor
+    again from `from` up to that sensor's own saved cursor (or now, when it has
+    none), with no event-id filter, and send it. A sensor whose cursor is at or
+    before `from` has nothing to re-read and is skipped. Records already delivered
+    are re-sent on purpose; Gundi drops them as duplicates. Progress is saved in
+    the request after every window.
 
     Never writes IndividualState, so the pull cursors do not move. Every exit
     records its outcome through `finish`; an unexpected error propagates to the
@@ -891,24 +941,33 @@ async def _run_reread(integration, action_config: PullEventsForIndividualConfig,
     except pydantic.ValidationError:
         logger.warning(f"Unreadable cursor state for {log_reference}; re-reading up to now.")
         cursor_state = None
-    cursors = []
-    if cursor_state is not None:
-        cursors = [_ensure_utc(ts) for stid in sensor_type_ids
-                   if (ts := cursor_state.get_sensor_state(stid).latest_timestamp) is not None]
-    stop_at = min(cursors) if cursors else now
+    # Each sensor stops at its own cursor: one stale or pinned cursor must not cut
+    # the others' range short.
+    sensor_stop = {}
+    for stid in sensor_type_ids:
+        ts = cursor_state.get_sensor_state(stid).latest_timestamp if cursor_state is not None else None
+        sensor_stop[stid] = _ensure_utc(ts) if ts is not None else now
 
     window_start = _parse_utc(request.get("from")) if isinstance(request, dict) else None
-    if window_start is None or window_start >= stop_at:
-        logger.info(f"Nothing to re-read for {log_reference} (request {request!r}); continuing with the pull.")
+    if window_start is not None:
+        sensor_stop = {stid: stop for stid, stop in sensor_stop.items() if stop > window_start}
+    if window_start is None or not sensor_stop:
+        requested = request.get("from") if isinstance(request, dict) else request
+        logger.warning(
+            f"Nothing to re-read for {log_reference} from {requested!r}: no sensor's cursor is past the "
+            "requested start (or it is not a date); the re-read is dropped and the pull continues.")
         await _clear_reread(integration_id, ind.id)
         return None
+    stop_at = max(sensor_stop.values())
 
     # The bird's usual window size, as in the steady-state pull.
     window = _compute_batch_window(ind.number_of_events, (now - ind.timestamp_start).total_seconds())
     if cursor_state is not None and cursor_state.window_seconds:
         window = min(window, timedelta(seconds=cursor_state.window_seconds))
     min_window = timedelta(seconds=settings.MIN_BACKFILL_WINDOW_SECONDS)
-    logger.info(f"Re-reading {log_reference} from {window_start.isoformat()} to {stop_at.isoformat()}.")
+    logger.info(
+        f"Re-reading {log_reference} from {window_start.isoformat()} to "
+        + ", ".join(f"{stop.isoformat()} (sensor {stid})" for stid, stop in sensor_stop.items()) + ".")
 
     device_name = _display_name(ind)
     auth_config = client.get_auth_config(integration)
@@ -926,13 +985,15 @@ async def _run_reread(integration, action_config: PullEventsForIndividualConfig,
             window_end = min(window_start + window, stop_at)
             events = []
             try:
-                for sensor_type_id in sensor_type_ids:
+                for sensor_type_id, sensor_stop_at in sensor_stop.items():
+                    if window_start >= sensor_stop_at:
+                        continue  # this sensor's range is already read
                     async with movebank_slot(auth_config.username, ceiling=settings.MOVEBANK_PULL_MAX_CONNECTIONS):
                         async for event in mb.get_individual_events_by_time(
                             study_id=action_config.study_id,
                             individual_id=ind.id,
                             timestamp_start=window_start,
-                            timestamp_end=window_end,
+                            timestamp_end=min(window_end, sensor_stop_at),
                             sensor_type_ids=[sensor_type_id],
                             minimum_event_id=1,
                         ):
@@ -1010,10 +1071,14 @@ async def action_reread_individuals(integration, action_config: RereadIndividual
         username=auth_config.username,
         password=auth_config.password.get_secret_value(),
     )
-    async with mb_client as mb:
-        async with wait_for_movebank_slot(
-                auth_config.username, wait_seconds=settings.STUDY_LISTING_SLOT_WAIT_SECONDS):
-            individual_rows = await mb.get_individuals_by_study(study_id=action_config.study_id)
+    try:
+        async with mb_client as mb:
+            async with wait_for_movebank_slot(
+                    auth_config.username, wait_seconds=settings.STUDY_LISTING_SLOT_WAIT_SECONDS):
+                individual_rows = await mb.get_individuals_by_study(study_id=action_config.study_id)
+    except NoConnectionSlot:
+        # Retryable provider capacity: the operator tries again shortly.
+        raise IntegrationRateLimitError(BUSY_MESSAGE) from None
     listed = {ind.id for ind in generate_individuals(individual_rows)}
 
     queued, unchanged, unknown = [], [], []

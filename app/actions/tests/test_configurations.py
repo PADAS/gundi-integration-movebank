@@ -244,3 +244,11 @@ def test_reread_config_ui_schema_has_study_and_individual_pickers():
     individuals = schema["individual_ids"]["items"]["gundi:reference"]
     assert individuals["action"] == "list_individuals"
     assert individuals["params"] == {"study_id": {"$data": "../study_id"}}
+
+
+def test_reread_config_rejects_a_start_that_is_not_a_date():
+    import pydantic
+    from app.actions.configurations import RereadIndividualsConfig
+    with pytest.raises(pydantic.ValidationError, match="start must be a date"):
+        RereadIndividualsConfig(study_id="12345", individual_ids=["1"], start="next tuesday-ish")
+    assert RereadIndividualsConfig(study_id="12345", individual_ids=["1"], start="2026-12-01").start == "2026-12-01"

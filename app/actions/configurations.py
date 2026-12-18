@@ -236,6 +236,15 @@ class RereadIndividualsConfig(GenericActionConfiguration, ExecutableActionMixin)
     def ui_schema(cls, *args, **kwargs):
         return _with_study_and_individual_pickers(super().ui_schema(*args, **kwargs))
 
+    @validator("start")
+    def _start_is_a_date(cls, value):
+        # Only the format is checked here; "in the past" is checked when the action runs.
+        try:
+            parse_date(value)
+        except (ValueError, OverflowError, TypeError):
+            raise ValueError("start must be a date or date and time, e.g. 2026-12-01 or 2026-12-01T06:00Z")
+        return value
+
 
 class BackfillEventsForIndividualConfig(InternalActionConfiguration):
     study_id: str

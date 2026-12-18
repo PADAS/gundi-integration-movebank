@@ -636,7 +636,8 @@ async def test_pull_not_pullable_without_timestamp_start(
     )
 
     assert result == {"skipped": "no_timestamp_start"}
-    assert _recorded(mock_schedule) == ("not_pullable", True, None)
+    # The listing count is kept, so an unchanged count does not make it due every tick.
+    assert _recorded(mock_schedule) == ("not_pullable", True, 120)
 
 
 @pytest.mark.asyncio
@@ -812,7 +813,7 @@ def make_counting_events_generator(events_per_call):
         calls["count"] += 1
         for i in range(events_per_call):
             yield {
-                "event_id": str(base + i),
+                "event_id": str(base + i + 1),  # real Movebank ids start at 1
                 "timestamp": "2026-06-17 00:00:00.000",
                 "location_lat": "1.5",
                 "location_long": "2.5",
@@ -917,7 +918,9 @@ def make_sized_events_generator(sizes):
         base = calls["count"] * 100000
         calls["count"] += 1
         for i in range(size):
-            yield _gps_event(base + i, "2026-06-17 00:00:00.000")
+            # Ids start at 1: a real Movebank event id is never 0, and the pull's
+            # dedup keeps an event at or before the cursor only if its id is >= 1.
+            yield _gps_event(base + i + 1, "2026-06-17 00:00:00.000")
     return _gen, calls
 
 
@@ -1246,7 +1249,8 @@ async def test_pull_gps_late_fix_is_fetched_and_sent(
     )
 
     assert captured["timestamp_start"] == cursor_ts - timedelta(hours=72)
-    assert captured["minimum_event_id"] == 101
+    # The handler applies the event-id filter itself (_keep_pulled_event); the client's is off.
+    assert captured["minimum_event_id"] == 0
     assert result["observations_sent"] == 1
     assert send.called
     saved = mock_state_store.get((str(integration.id), "pull_events_for_individual", "111"))
@@ -4334,10 +4338,11 @@ def test_type_description_defaults_to_the_portal_text():
 def test_reread_action_is_registered_and_not_owned_elsewhere():
     from app.actions.configurations import RereadIndividualsConfig
     from app.actions.core import discover_actions
+    from app.actions.handlers import action_reread_individuals
     actions = discover_actions("app.actions.handlers", "action_")
     assert "reread_individuals" in actions
     assert actions["reread_individuals"][1] is RereadIndividualsConfig
-    assert "reread_individuals" not in ("permissions", "push_observations")
+    assert actions["reread_individuals"][0] is action_reread_individuals
 
 
 def _reread_config(individual_ids=("1",), start="2026-12-01"):
@@ -4660,3 +4665,263 @@ async def test_reread_without_a_cursor_reads_up_to_now(
     assert len(calls) == 1
     assert calls[0]["timestamp_end"] >= before
     assert (str(integration.id), "pull_events_for_individual", "111") not in mock_state_store
+
+
+# ------------------------------------------------- final-review fixes (A1-A4, B3, C1, C2, C4)
+
+def _movebank_records(records):
+    """Stands in for Movebank: yields the stored events whose timestamp is in the
+    queried range and whose id passes the client's own `>= minimum_event_id`
+    filter, recording each call's kwargs."""
+    calls = []
+
+    async def _gen(**kwargs):
+        calls.append(kwargs)
+        for e in records:
+            try:
+                ts = datetime.strptime(e["timestamp"], "%Y-%m-%d %H:%M:%S.000").replace(tzinfo=timezone.utc)
+            except ValueError:
+                ts = None
+            in_range = ts is None or kwargs["timestamp_start"] <= ts <= kwargs["timestamp_end"]
+            if in_range and int(e["event_id"]) >= kwargs["minimum_event_id"]:
+                yield e
+    return _gen, calls
+
+
+def _fmt(ts):
+    return ts.strftime("%Y-%m-%d %H:%M:%S.000")
+
+
+def _seed_gps_cursor(mock_state_store, integration, cursor_ts, highest_event_id):
+    state = IndividualState(individual_id="111", study_id="12345")
+    state.update_sensor_state(653, cursor_ts, highest_event_id)
+    mock_state_store[(str(integration.id), "pull_events_for_individual", "111")] = state.dict()
+
+
+
+def _sent_count(mock_send):
+    return sum(len(call.kwargs["observations"]) for call in mock_send.await_args_list)
+
+
+def test_keep_pulled_event_rule():
+    from app.actions.handlers import _keep_pulled_event
+    cursor = datetime(2026, 12, 8, 14, tzinfo=timezone.utc)
+    newer = _fmt(cursor + timedelta(seconds=1))
+    older = _fmt(cursor - timedelta(hours=1))
+    # Newer than the timestamp cursor: always kept, whatever its id.
+    assert _keep_pulled_event(_gps_event(1, newer), cursor, 501)
+    # At or before the cursor: the event-id filter applies.
+    assert _keep_pulled_event(_gps_event(900, older), cursor, 501)
+    assert not _keep_pulled_event(_gps_event(450, older), cursor, 501)
+    assert not _keep_pulled_event(_gps_event(500, _fmt(cursor)), cursor, 501)
+    assert _keep_pulled_event(_gps_event(501, _fmt(cursor)), cursor, 501)
+    # Unparseable timestamp: the event-id filter applies.
+    assert not _keep_pulled_event(_gps_event(450, "garbage"), cursor, 501)
+    assert _keep_pulled_event(_gps_event(501, "garbage"), cursor, 501)
+
+
+@pytest.mark.asyncio
+async def test_pull_sends_newer_fixes_with_lower_ids_after_a_late_fix(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store
+):
+    # Window N sends a late fix (old timestamp, high id); window N+1 holds fixes
+    # with newer timestamps but lower ids. They must still be sent.
+    cursor_ts = (datetime.now(tz=timezone.utc) - timedelta(days=10)).replace(microsecond=0)
+    _seed_gps_cursor(mock_state_store, integration, cursor_ts, 500)
+    late = _gps_event(900, _fmt(cursor_ts - timedelta(hours=1)))
+    newer = [_gps_event(800, _fmt(cursor_ts + timedelta(days=6))),
+             _gps_event(801, _fmt(cursor_ts + timedelta(days=7)))]
+    gen, calls = _movebank_records([late, *newer])
+    mock_movebank_client.get_individual_events_by_time = gen
+    mock_send = mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    assert result["observations_sent"] == 3
+    assert all(c["minimum_event_id"] == 0 for c in calls)  # the handler filters, not the client
+    saved = IndividualState.parse_obj(mock_state_store[(str(integration.id), "pull_events_for_individual", "111")])
+    assert saved.get_sensor_state(653).latest_timestamp == cursor_ts + timedelta(days=7)
+    assert saved.get_sensor_state(653).highest_event_id == 900
+
+
+@pytest.mark.asyncio
+async def test_pull_margin_reread_still_drops_already_sent_events(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store
+):
+    cursor_ts = (datetime.now(tz=timezone.utc) - timedelta(days=2)).replace(microsecond=0)
+    _seed_gps_cursor(mock_state_store, integration, cursor_ts, 500)
+    already_sent = _gps_event(450, _fmt(cursor_ts - timedelta(hours=2)))
+    at_cursor = _gps_event(500, _fmt(cursor_ts))  # exactly at the cursor, id below it
+    late = _gps_event(900, _fmt(cursor_ts - timedelta(hours=1)))
+    gen, _ = _movebank_records([already_sent, at_cursor, late])
+    mock_movebank_client.get_individual_events_by_time = gen
+    mock_send = mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    assert result["observations_sent"] == 1
+    sent = [obs for call in mock_send.await_args_list for obs in call.kwargs["observations"]]
+    assert [obs["recorded_at"] for obs in sent] == [(cursor_ts - timedelta(hours=1)).isoformat()]
+
+
+@pytest.mark.asyncio
+async def test_pull_overflowing_first_window_keeps_the_gps_margin_for_the_retry(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store
+):
+    mocker.patch("app.actions.handlers.settings.MAX_RECORDS_PER_PULL_WINDOW", 3)
+    cursor_ts = (datetime.now(tz=timezone.utc) - timedelta(days=10)).replace(microsecond=0)
+    _seed_gps_cursor(mock_state_store, integration, cursor_ts, 500)
+    late = _gps_event(900, _fmt(cursor_ts - timedelta(hours=1)))
+    newer = [_gps_event(501, _fmt(cursor_ts + timedelta(days=1))),
+             _gps_event(502, _fmt(cursor_ts + timedelta(days=2))),
+             _gps_event(503, _fmt(cursor_ts + timedelta(days=4, hours=12)))]
+    gen, calls = _movebank_records([late, *newer])
+    mock_movebank_client.get_individual_events_by_time = gen
+    mock_send = mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    # The first window (4 records) was discarded; the retry re-read the margin.
+    assert calls[0]["timestamp_start"] == cursor_ts - timedelta(hours=72)
+    assert calls[1]["timestamp_start"] == cursor_ts - timedelta(hours=72)
+    assert all(c["timestamp_start"] >= cursor_ts for c in calls[2:])
+    assert result["observations_sent"] == 4
+    sent_at = {obs["recorded_at"] for call in mock_send.await_args_list for obs in call.kwargs["observations"]}
+    assert (cursor_ts - timedelta(hours=1)).isoformat() in sent_at
+
+
+@pytest.mark.asyncio
+async def test_reread_reads_each_sensor_up_to_its_own_cursor(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    # The accessory cursor is stale (before the requested start); the GPS cursor is
+    # well after it. The GPS range is read in full; accessory has nothing to read.
+    state = IndividualState(individual_id="111", study_id="12345")
+    state.update_sensor_state(653, REREAD_CURSOR_TS, 500)
+    state.update_sensor_state(7842954, datetime(2026, 11, 20, tzinfo=timezone.utc), 400)
+    mock_state_store[(str(integration.id), "pull_events_for_individual", "111")] = json.loads(state.json())
+    mock_state_store[(str(integration.id), "reread_request", "111")] = {"from": "2026-12-01T00:00:00+00:00"}
+    gen, calls = _ranged_events_generator([
+        _gps_event(300, "2026-12-03 10:00:00"), _gps_event(301, "2026-12-10 10:00:00")])
+    mock_movebank_client.get_individual_events_by_time = gen
+    mock_send = mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    result = await action_pull_events_for_individual(
+        integration=integration,
+        action_config=_sub_action_config(individual_overrides={"sensor_type_ids": "gps,accessory-measurements"}),
+    )
+
+    assert result == {"reread": "done", "observations_sent": 2}
+    assert all(c["sensor_type_ids"] == [653] for c in calls)
+    assert calls[0]["timestamp_start"] == datetime(2026, 12, 1, tzinfo=timezone.utc)
+    assert calls[-1]["timestamp_end"] == REREAD_CURSOR_TS
+    assert _sent_count(mock_send) == 2
+    assert (str(integration.id), "reread_request", "111") not in mock_state_store
+
+
+@pytest.mark.asyncio
+async def test_reread_with_nothing_to_read_warns(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule, caplog
+):
+    import logging
+    _seed_reread(mock_state_store, integration, reread_from="2026-12-15T00:00:00+00:00")
+    mock_movebank_client.get_individual_events_by_time = make_events_generator([])
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    with caplog.at_level(logging.WARNING, logger="app.actions.handlers"):
+        await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("individual:111" in m and "2026-12-15" in m for m in warnings)
+    assert (str(integration.id), "reread_request", "111") not in mock_state_store
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overrides, skipped", [
+    ({"timestamp_start": ""}, "no_timestamp_start"),
+    ({"sensor_type_ids": "no-such-sensor"}, "no_supported_sensors"),
+])
+async def test_not_pullable_bird_stores_count_and_drops_its_reread(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule, caplog,
+        overrides, skipped
+):
+    import logging
+    mock_state_store[(str(integration.id), "reread_request", "111")] = {"from": "2026-12-01T00:00:00+00:00"}
+    mock_schedule.read_bird.return_value = (None, True)
+
+    with caplog.at_level(logging.WARNING, logger="app.actions.handlers"):
+        result = await action_pull_events_for_individual(
+            integration=integration,
+            action_config=_sub_action_config(individual_overrides=overrides, number_of_events_at_trigger=120),
+        )
+
+    assert result == {"skipped": skipped}
+    assert _recorded(mock_schedule) == ("not_pullable", True, 120)
+    assert (str(integration.id), "reread_request", "111") not in mock_state_store
+    mock_schedule.clear_forced.assert_awaited_once_with(str(integration.id), "111")
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("re-read" in m.lower() and "individual:111" in m for m in warnings)
+
+
+@pytest.mark.asyncio
+async def test_not_pullable_bird_without_reread_leaves_forced_alone(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    result = await action_pull_events_for_individual(
+        integration=integration,
+        action_config=_sub_action_config(individual_overrides={"timestamp_start": ""}),
+    )
+    assert result == {"skipped": "no_timestamp_start"}
+    assert not mock_schedule.clear_forced.called
+
+
+@pytest.mark.asyncio
+async def test_not_due_skip_clears_the_waiting_mark(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    from app.services.movebank_schedule import BirdSchedule
+    mock_schedule.read_bird.return_value = (BirdSchedule(due_at=time.time() + 3600, events_seen=120), False)
+
+    result = await action_pull_events_for_individual(
+        integration=integration, action_config=_sub_action_config(number_of_events_at_trigger=120))
+
+    assert result == {"skipped": "not_due"}
+    mock_schedule.clear_waiting.assert_awaited_once_with(str(integration.id), "111")
+    assert not mock_schedule.record_outcome.called
+
+
+@pytest.mark.asyncio
+async def test_forced_bird_without_reread_request_is_unforced_and_pulled(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    mock_schedule.read_bird.return_value = (None, True)
+    mock_movebank_client.get_individual_events_by_time = make_events_generator(
+        [_gps_event(100, "2026-01-01 10:00:00.000")])
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    assert result == {"observations_sent": 1}
+    mock_schedule.clear_forced.assert_awaited_once_with(str(integration.id), "111")
+    assert _recorded(mock_schedule)[0] == "fetched"
+
+
+@pytest.mark.asyncio
+async def test_reread_action_reports_busy_when_no_listing_slot(
+        mocker, integration, mock_auth_config, reread_listing, mock_state_store, mock_schedule
+):
+    from contextlib import asynccontextmanager
+    from app.actions.handlers import BUSY_MESSAGE, action_reread_individuals
+    from app.services.errors import IntegrationRateLimitError
+    from app.services.movebank_connections import NoConnectionSlot
+
+    @asynccontextmanager
+    async def _no_slot(username, **kwargs):
+        raise NoConnectionSlot("full")
+        yield
+    mocker.patch("app.actions.handlers.wait_for_movebank_slot", _no_slot)
+
+    with pytest.raises(IntegrationRateLimitError, match=BUSY_MESSAGE):
+        await action_reread_individuals(integration=integration, action_config=_reread_config())
+    assert mock_state_store == {}
+    assert not mock_schedule.force_due.called
