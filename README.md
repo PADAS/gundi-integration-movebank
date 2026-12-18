@@ -46,6 +46,10 @@ This is Gundi's integration for pulling data from Movebank Studies.
   connection ceiling (Movebank allows ~31).
 - `ACCESSORY_SETTLING_HOURS` (default 12) — how far back accessory-measurements
   queries re-read, since those records can arrive hours late.
+- `GPS_SETTLING_HOURS` (default 72) — how far back GPS queries re-read, so fixes
+  that reach Movebank late with earlier timestamps are not skipped.
+- `SETTLING_MAX_EVENTS` (default 5000) — caps the GPS re-read for dense tags:
+  the margin shrinks to the time this many events span at the tag's average rate.
 - `BACKFILL_MAX_CONCURRENCY` (default 8) — individuals in flight per backfill job.
 - `REFERENCE_CACHE_TTL_SECONDS` (default 600) — how long the study and
   individual lists behind the pickers are cached. The portal queries on every

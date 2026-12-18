@@ -68,18 +68,32 @@ BACKFILL_MAX_ATTEMPTS = 5
 MAX_RECORDS_PER_BACKFILL_STEP = 10000
 
 
-def _query_start_for_sensor(sensor_type_id: int, sensor_start: datetime, minimum_event_id: int) -> datetime:
-    """Accessory-measurements can arrive hours late, so its query re-reads back
-    ACCESSORY_SETTLING_HOURS — but only once there's a real prior cursor for
-    this sensor (minimum_event_id > 1, i.e. at least one event already
-    recorded). Widening a freshly-seeded cursor (minimum_event_id == 1, no
-    prior events — e.g. right after _seed_pull_cursor_at_end) would re-read
-    [T-settling, T) with minimum_event_id=1 and re-emit duplicates of
-    everything already sent in that span. GPS is prompt and always uses its
-    exact cursor."""
-    if (sensor_type_id == MovebankClient.MOVEBANK_SENSOR_TYPE_LABEL_TO_ID["accessory-measurements"]
-            and minimum_event_id > 1):
+def _query_start_for_sensor(sensor_type_id: int, sensor_start: datetime, minimum_event_id: int,
+                            events_per_hour: float = 0.0) -> datetime:
+    """Records can reach Movebank well after their timestamp, so the query
+    re-reads a settling margin behind the sensor cursor: ACCESSORY_SETTLING_HOURS
+    for accessory-measurements, GPS_SETTLING_HOURS for GPS. The event-id filter
+    drops already-sent events, so the re-read emits no duplicates.
+
+    The margin applies only once there's a real prior cursor for this sensor
+    (minimum_event_id > 1, i.e. at least one event already recorded). Widening
+    a freshly-seeded cursor (minimum_event_id == 1, no prior events — e.g. right
+    after _seed_pull_cursor_at_end) would re-read [T-margin, T) with
+    minimum_event_id=1 and re-emit duplicates of everything already sent in
+    that span.
+
+    The GPS margin is capped at the time SETTLING_MAX_EVENTS events span at the
+    tag's average rate (events_per_hour), so a dense tag does not re-read an
+    unbounded number of records. Accessory is not density-capped."""
+    if minimum_event_id <= 1:
+        return sensor_start
+    if sensor_type_id == MovebankClient.MOVEBANK_SENSOR_TYPE_LABEL_TO_ID["accessory-measurements"]:
         return sensor_start - timedelta(hours=settings.ACCESSORY_SETTLING_HOURS)
+    if sensor_type_id == MovebankClient.MOVEBANK_SENSOR_TYPE_LABEL_TO_ID["gps"]:
+        margin_hours = settings.GPS_SETTLING_HOURS
+        if events_per_hour > 0:
+            margin_hours = min(margin_hours, settings.SETTLING_MAX_EVENTS / events_per_hour)
+        return sensor_start - timedelta(hours=margin_hours)
     return sensor_start
 
 
@@ -484,6 +498,7 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
     # needlessly small windows (extra Movebank calls) for high-frequency tags.
     total_seconds = (now - ind.timestamp_start).total_seconds()
     batch_window_size = _compute_batch_window(ind.number_of_events, total_seconds)
+    events_per_hour = (ind.number_of_events or 0) / max(total_seconds / 3600, 1)
     if individual_state.window_seconds:
         # A previous run found the density-based window too dense to send; keep
         # the smaller size it settled on.
@@ -555,7 +570,8 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
                 sensor_start = sensor_type_timestamps[sensor_type_id]
                 if sensor_start > end_at:
                     continue  # this sensor is already past the window
-                query_start = _query_start_for_sensor(sensor_type_id, sensor_start, minimum_event_ids[sensor_type_id])
+                query_start = _query_start_for_sensor(
+                    sensor_type_id, sensor_start, minimum_event_ids[sensor_type_id], events_per_hour)
                 if resume_from and query_start == sensor_start:
                     # A sensor that re-reads a settling margin keeps its full query,
                     # so late records below the resume point are still fetched

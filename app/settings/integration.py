@@ -20,6 +20,12 @@ REFERENCE_CACHE_TTL_SECONDS = env.int("REFERENCE_CACHE_TTL_SECONDS", 600)  # 10 
 # timestamp; the accessory query re-reads this many hours so late arrivals are
 # caught (the event-id filter drops already-sent events, so no duplicates).
 ACCESSORY_SETTLING_HOURS = env.int("ACCESSORY_SETTLING_HOURS", 12)
+# GPS fixes can also reach Movebank late, carrying earlier timestamps than the
+# saved cursor; the GPS query re-reads this many hours behind its cursor. The
+# margin shrinks for dense tags so it never spans more than SETTLING_MAX_EVENTS
+# events at the tag's average rate.
+GPS_SETTLING_HOURS = env.int("GPS_SETTLING_HOURS", 72)
+SETTLING_MAX_EVENTS = env.int("SETTLING_MAX_EVENTS", 5000)
 # Rolling-queue width for a backfill job: how many individuals are in flight at
 # once. Deliberately below MOVEBANK_MAX_CONNECTIONS so backfill never starves
 # the steady-state pull or other integrations on the same username.

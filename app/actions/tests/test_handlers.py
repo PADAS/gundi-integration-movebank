@@ -19,6 +19,7 @@ from app.actions.handlers import (
     action_backfill_events_for_individual,
     action_pull_events_for_individual,
     action_pull_observations,
+    _query_start_for_sensor,
     _resolve_start,
 )
 from app.actions.backfill_queue import BackfillJob as _BackfillJob
@@ -684,6 +685,69 @@ async def test_pull_accessory_query_applies_settling_margin(
     # First fetch for the accessory sensor starts >= 12h before the cursor.
     assert captured["sensor_type_ids"] == [7842954]
     assert captured["timestamp_start"] <= cursor_ts - timedelta(hours=12)
+
+
+GPS = 653
+ACC = 7842954
+_T = datetime(2026, 12, 8, 14, 0, tzinfo=timezone.utc)
+
+
+def test_gps_query_rereads_settling_margin():
+    assert _query_start_for_sensor(GPS, _T, minimum_event_id=10) == _T - timedelta(hours=72)
+
+
+def test_gps_query_not_widened_without_prior_events():
+    assert _query_start_for_sensor(GPS, _T, minimum_event_id=1) == _T
+
+
+def test_gps_margin_shrinks_for_dense_tags():
+    # 3600 events/hour (1 Hz): 5000 events fit in 5000/3600 hours
+    start = _query_start_for_sensor(GPS, _T, minimum_event_id=10, events_per_hour=3600.0)
+    assert start == _T - timedelta(hours=5000 / 3600)
+
+
+def test_gps_margin_full_for_sparse_tags():
+    assert _query_start_for_sensor(GPS, _T, 10, events_per_hour=2.0) == _T - timedelta(hours=72)
+
+
+def test_accessory_margin_unchanged_by_density():
+    assert _query_start_for_sensor(ACC, _T, 10, events_per_hour=3600.0) == _T - timedelta(hours=12)
+
+
+@pytest.mark.asyncio
+async def test_pull_gps_late_fix_is_fetched_and_sent(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store
+):
+    cursor_ts = datetime(2026, 12, 8, 14, 0, tzinfo=timezone.utc)
+    state = IndividualState(individual_id="111", study_id="12345")
+    state.update_sensor_state(653, cursor_ts, 100)
+    mock_state_store[(str(integration.id), "pull_events_for_individual", "111")] = state.dict()
+
+    captured = {}
+    events = [_gps_event(101, "2026-12-08 07:00:00.000")]
+    inner = make_events_generator(events)
+
+    async def _gen(**kwargs):
+        if captured:  # later windows have nothing new
+            return
+        captured.update(kwargs)  # the first fetch is the settling re-read
+        async for e in inner(**kwargs):
+            yield e
+    mock_movebank_client.get_individual_events_by_time = _gen
+    send = mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    result = await action_pull_events_for_individual(
+        integration=integration, action_config=_sub_action_config()
+    )
+
+    assert captured["timestamp_start"] == cursor_ts - timedelta(hours=72)
+    assert captured["minimum_event_id"] == 101
+    assert result["observations_sent"] == 1
+    assert send.called
+    saved = mock_state_store.get((str(integration.id), "pull_events_for_individual", "111"))
+    gps_state = IndividualState.parse_obj(saved).get_sensor_state(653)
+    assert gps_state.latest_timestamp == cursor_ts
+    assert gps_state.highest_event_id == 101
 
 
 @pytest.mark.asyncio
@@ -3554,7 +3618,9 @@ async def test_pull_events_resumes_an_empty_stretch_across_runs(
     mocker.patch("app.actions.handlers.time.monotonic", return_value=0)
     await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
 
-    assert calls["windows"][1][0] == cursor_ts + timedelta(days=5)
+    # GPS keeps its settling re-read during a resumed scan, so the resumed query starts one margin behind the event cursor,
+    # not at the scan position.
+    assert calls["windows"][1][0] == cursor_ts - timedelta(hours=72)
     assert IndividualState.parse_obj(mock_state_store[key]).scan_from is None
     assert quiet_key in mock_state_store
 
