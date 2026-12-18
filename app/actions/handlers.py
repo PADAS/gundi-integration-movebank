@@ -35,7 +35,7 @@ from app.actions import reference_data
 from app.actions.transform import _ensure_utc, build_observation, chunks
 from app.services import movebank_schedule, reference_cache
 from app.services.action_scheduler import crontab_schedule, trigger_action, trigger_actions
-from app.services.activity_logger import activity_logger
+from app.services.activity_logger import activity_logger, log_action_activity, LogLevel
 from app.services.errors import IntegrationRateLimitError
 from app.services.gundi import send_observations_to_gundi
 from app.services.movebank_connections import movebank_slot, NoConnectionSlot, wait_for_movebank_slot
@@ -400,6 +400,7 @@ async def action_pull_observations(integration, action_config: PullObservationsC
             f"Skipping pull for study {action_config.study_id}: Movebank connection budget "
             "exhausted; the next scheduled tick will retry."
         )
+        await _warn_listing_skipped(integration_id, action_config.study_id)
         return {"skipped": "no_connection_slot"}
 
     individuals = list(generate_individuals(individual_rows))
@@ -408,6 +409,7 @@ async def action_pull_observations(integration, action_config: PullObservationsC
     now = time.time()
     snapshot = await movebank_schedule.read_schedule(integration_id)
     schedule_enabled = settings.PULL_SCHEDULE_ENABLED
+    await _warn_overdue(integration_id, action_config.study_id, individuals, snapshot, now=now)
     due = _due_individuals(individuals, snapshot, now=now)
     # With the schedule off every bird is still triggered (the per-bird guard
     # does the skipping), but only the due ones are marked as waiting: the
@@ -437,6 +439,66 @@ async def action_pull_observations(integration, action_config: PullObservationsC
         "sub_actions_triggered": len(triggered),
         "not_due": len(individuals) - len(due),
     }
+
+
+OVERDUE_WARNING_ACTION_ID = "pull_overdue_warning"
+LISTING_SKIPPED_WARNING_ACTION_ID = "pull_listing_skipped_warning"
+WARNING_THROTTLE_SECONDS = 3600
+MAX_OVERDUE_LISTED = 20
+
+
+async def _warn_once_per_hour(integration_id: str, throttle_action_id: str, title: str, data: dict):
+    """Write a WARNING to the portal activity log at most once an hour per
+    throttle key. Never raises: a warning must not fail or skip a pull."""
+    try:
+        if not await state_manager.set_if_absent(
+                integration_id, throttle_action_id, ttl_seconds=WARNING_THROTTLE_SECONDS):
+            return
+        await log_action_activity(
+            integration_id=integration_id, action_id="pull_observations",
+            level=LogLevel.WARNING, title=title, data=data,
+        )
+    except Exception as exc:
+        logger.warning(f"Could not write the '{throttle_action_id}' activity log warning: {exc!r}")
+
+
+async def _warn_overdue(integration_id: str, study_id: str, individuals, snapshot, *, now: float):
+    """Warn about listed birds that have waited too long for a completed pull."""
+    try:
+        late = movebank_schedule.overdue(
+            snapshot, listed_ids=[i.id for i in individuals], now=now,
+            threshold_hours=settings.OVERDUE_WARNING_HOURS,
+        )
+    except Exception as exc:
+        logger.warning(f"Could not compute overdue individuals: {exc!r}")
+        return
+    if not late:
+        return
+    names = {i.id: i.local_identifier for i in individuals}
+    noun = "individual has" if len(late) == 1 else "individuals have"
+    title = (
+        f"{len(late)} {noun} had no completed Movebank pull for over "
+        f"{settings.OVERDUE_WARNING_HOURS:g} hours"
+    )
+    data = {
+        "study_id": study_id,
+        "total": len(late),
+        "individuals": [
+            {"id": ind_id, "local_identifier": names.get(ind_id),
+             "hours_waiting": round(hours, 1), "last_outcome": outcome}
+            for ind_id, hours, outcome in late[:MAX_OVERDUE_LISTED]
+        ],
+    }
+    await _warn_once_per_hour(integration_id, OVERDUE_WARNING_ACTION_ID, title, data)
+
+
+async def _warn_listing_skipped(integration_id: str, study_id: str):
+    title = (
+        f"Movebank study {study_id} could not be listed: no connection slot after "
+        f"{settings.STUDY_LISTING_SLOT_WAIT_SECONDS} s"
+    )
+    await _warn_once_per_hour(
+        integration_id, LISTING_SKIPPED_WARNING_ACTION_ID, title, {"study_id": study_id})
 
 
 def _due_individuals(individuals, snapshot, *, now: float) -> list:

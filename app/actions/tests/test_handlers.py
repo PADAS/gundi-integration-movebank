@@ -121,6 +121,117 @@ async def test_study_pull_triggers_only_due_birds(study_pull, mock_schedule):
     assert mock_schedule.mark_waiting.await_args.args[1] == ["A", "C"]
 
 
+def _waiting_snapshot(waiting):
+    from app.services.movebank_schedule import ScheduleSnapshot
+    return ScheduleSnapshot(entries={}, waiting=waiting, forced=set())
+
+
+@pytest.fixture
+def warn_mocks(mocker, study_pull, mock_schedule):
+    from types import SimpleNamespace
+    return SimpleNamespace(
+        log=mocker.patch("app.actions.handlers.log_action_activity", AsyncMock()),
+        once=mocker.patch("app.actions.handlers.state_manager.set_if_absent", AsyncMock(return_value=True)),
+        schedule=mock_schedule,
+    )
+
+
+@pytest.mark.asyncio
+async def test_overdue_birds_are_reported_once_per_hour(warn_mocks):
+    from app.services.activity_logger import LogLevel
+    now = time.time()
+    warn_mocks.schedule.read_schedule.return_value = _waiting_snapshot({"A": now - 4 * 3600, "B": now - 3600})
+
+    await _run_study_pull()
+
+    call = warn_mocks.log.await_args.kwargs
+    assert call["level"] == LogLevel.WARNING
+    assert call["action_id"] == "pull_observations"
+    assert call["title"] == "1 individual has had no completed Movebank pull for over 3 hours"
+    assert [i["id"] for i in call["data"]["individuals"]] == ["A"]
+    assert call["data"]["study_id"] == "12345"
+    assert call["data"]["total"] == 1
+    assert call["data"]["individuals"][0]["hours_waiting"] == pytest.approx(4.0, abs=0.1)
+    assert warn_mocks.once.await_args.args[1] == "pull_overdue_warning"
+    assert warn_mocks.once.await_args.kwargs["ttl_seconds"] == 3600
+
+
+@pytest.mark.asyncio
+async def test_overdue_warning_is_throttled(warn_mocks):
+    warn_mocks.once.return_value = False
+    warn_mocks.schedule.read_schedule.return_value = _waiting_snapshot({"A": time.time() - 4 * 3600})
+
+    await _run_study_pull()
+
+    assert not warn_mocks.log.called
+
+
+@pytest.mark.asyncio
+async def test_overdue_warning_ignores_birds_not_in_listing(warn_mocks):
+    warn_mocks.schedule.read_schedule.return_value = _waiting_snapshot({"GONE": time.time() - 9 * 3600})
+
+    await _run_study_pull()
+
+    assert not warn_mocks.log.called
+
+
+@pytest.mark.asyncio
+async def test_overdue_warning_lists_at_most_20_and_reports_total(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_schedule, warn_mocks):
+    ids = [f"B{n:02d}" for n in range(25)]
+    rows = [{**INDIVIDUAL_ROW, "id": i} for i in ids]
+    mock_movebank_client.get_individuals_by_study = AsyncMock(return_value=rows)
+    now = time.time()
+    mock_schedule.read_schedule.return_value = _waiting_snapshot(
+        {i: now - (10 + n) * 3600 for n, i in enumerate(ids)})
+
+    await _run_study_pull()
+
+    call = warn_mocks.log.await_args.kwargs
+    assert call["title"].startswith("25 individuals have had no completed Movebank pull for over 3 hours")
+    assert call["data"]["total"] == 25
+    assert len(call["data"]["individuals"]) == 20
+    assert call["data"]["individuals"][0]["id"] == "B24"
+
+
+@pytest.mark.asyncio
+async def test_listing_skip_is_reported(mocker, integration, mock_auth_config, mock_movebank_client, warn_mocks):
+    from app.services.movebank_connections import NoConnectionSlot
+    from app.services.activity_logger import LogLevel
+    def _raise(*a, **k):
+        raise NoConnectionSlot("full")
+    mocker.patch("app.actions.handlers.wait_for_movebank_slot", _raise)
+
+    result = await _run_study_pull()
+
+    assert result == {"skipped": "no_connection_slot"}
+    call = warn_mocks.log.await_args.kwargs
+    assert call["level"] == LogLevel.WARNING
+    assert "could not be listed" in call["title"]
+    assert "45 s" in call["title"]
+    assert warn_mocks.once.await_args.args[1] == "pull_listing_skipped_warning"
+
+
+@pytest.mark.asyncio
+async def test_warning_failure_does_not_fail_the_pull(warn_mocks, study_pull):
+    warn_mocks.log.side_effect = RuntimeError("portal down")
+    warn_mocks.schedule.read_schedule.return_value = _waiting_snapshot({"A": time.time() - 4 * 3600})
+
+    result = await _run_study_pull()
+
+    assert result["sub_actions_triggered"] == 3
+
+
+@pytest.mark.asyncio
+async def test_throttle_failure_does_not_fail_the_pull(warn_mocks):
+    warn_mocks.once.side_effect = RuntimeError("redis down")
+    warn_mocks.schedule.read_schedule.return_value = _waiting_snapshot({"A": time.time() - 4 * 3600})
+
+    result = await _run_study_pull()
+
+    assert result["sub_actions_triggered"] == 3
+
+
 @pytest.mark.asyncio
 async def test_study_pull_triggers_bird_without_entry(study_pull, mock_schedule):
     from app.services.movebank_schedule import BirdSchedule

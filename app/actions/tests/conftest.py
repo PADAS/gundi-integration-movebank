@@ -51,6 +51,7 @@ def mock_state_manager_redis(mocker):
     mocker.patch("app.actions.handlers.state_manager.get_state", AsyncMock(return_value={}))
     mocker.patch("app.actions.handlers.state_manager.set_state", AsyncMock(return_value=None))
     mocker.patch("app.actions.handlers.state_manager.delete_state", AsyncMock(return_value=None))
+    mocker.patch("app.actions.handlers.state_manager.set_if_absent", AsyncMock(return_value=False))
 
 
 @pytest.fixture(autouse=True)
