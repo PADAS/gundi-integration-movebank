@@ -522,8 +522,13 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
     saved_scan_from = individual_state.scan_from
     # Only a stretch scanned by an EARLIER run is skipped; within this run each
     # window still queries from the sensor cursors (keeping the accessory settling
-    # re-read), as before.
+    # re-read on every window, GPS on the first), as before.
     resume_from = individual_state.scan_from
+    # GPS re-reads its settling margin on the first query of a run only: later
+    # (often empty, small) windows query from the cursor, so a dormant dense tag
+    # does not re-download the margin on every window.
+    gps_id = MovebankClient.MOVEBANK_SENSOR_TYPE_LABEL_TO_ID["gps"]
+    gps_margin_read = False
 
     async def save_cursor_state():
         nonlocal saved_scan_from
@@ -570,8 +575,13 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
                 sensor_start = sensor_type_timestamps[sensor_type_id]
                 if sensor_start > end_at:
                     continue  # this sensor is already past the window
-                query_start = _query_start_for_sensor(
-                    sensor_type_id, sensor_start, minimum_event_ids[sensor_type_id], events_per_hour)
+                if sensor_type_id == gps_id and gps_margin_read:
+                    query_start = sensor_start
+                else:
+                    query_start = _query_start_for_sensor(
+                        sensor_type_id, sensor_start, minimum_event_ids[sensor_type_id], events_per_hour)
+                    if sensor_type_id == gps_id:
+                        gps_margin_read = True
                 if resume_from and query_start == sensor_start:
                     # A sensor that re-reads a settling margin keeps its full query,
                     # so late records below the resume point are still fetched

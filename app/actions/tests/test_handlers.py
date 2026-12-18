@@ -751,6 +751,26 @@ async def test_pull_gps_late_fix_is_fetched_and_sent(
 
 
 @pytest.mark.asyncio
+async def test_pull_gps_margin_is_read_once_per_run(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store
+):
+    cursor_ts = datetime.now(tz=timezone.utc) - timedelta(days=15)
+    state = IndividualState(individual_id="111", study_id="12345")
+    state.update_sensor_state(653, cursor_ts, 500)
+    mock_state_store[(str(integration.id), "pull_events_for_individual", "111")] = state.dict()
+    gen, calls = make_sized_events_generator([0])
+    mock_movebank_client.get_individual_events_by_time = gen
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    starts = [w[0] for w in calls["windows"]]
+    assert len(starts) >= 2
+    assert starts[0] == cursor_ts - timedelta(hours=72)
+    assert all(t >= cursor_ts for t in starts[1:])
+
+
+@pytest.mark.asyncio
 async def test_pull_acquires_connection_slot(
         mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store
 ):
@@ -3618,9 +3638,11 @@ async def test_pull_events_resumes_an_empty_stretch_across_runs(
     mocker.patch("app.actions.handlers.time.monotonic", return_value=0)
     await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
 
-    # GPS keeps its settling re-read during a resumed scan, so the resumed query starts one margin behind the event cursor,
-    # not at the scan position.
+    # The resumed run's first GPS query re-reads the settling margin behind the
+    # cursor; later windows in that run clamp to the resume point.
     assert calls["windows"][1][0] == cursor_ts - timedelta(hours=72)
+    assert len(calls["windows"]) > 2
+    assert all(w[0] >= cursor_ts + timedelta(days=5) for w in calls["windows"][2:])
     assert IndividualState.parse_obj(mock_state_store[key]).scan_from is None
     assert quiet_key in mock_state_store
 
