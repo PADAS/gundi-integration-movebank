@@ -224,19 +224,20 @@ class RereadIndividualsConfig(GenericActionConfiguration, ExecutableActionMixin)
         min_items=1,
         max_items=50,
     )
-    start: Optional[str] = Field(
-        None,
-        title="Start date",
-        description="Re-read each individual's data from this date (e.g. 2026-12-01, UTC) up to "
-                    "where its regular pull has reached. Records already delivered are sent again. "
-                    "Required unless cancelling.",
-    )
+    # Declared before `start` so the start validator can see it.
     cancel: bool = Field(
         False,
         title="Cancel queued re-reads",
         description="Remove the queued re-read for the listed individuals instead of queuing one. "
                     "A re-read pauses an individual's regular pull until it finishes; cancelling "
                     "returns it to its regular pull. The start date is ignored.",
+    )
+    start: Optional[str] = Field(
+        None,
+        title="Start date",
+        description="Re-read each individual's data from this date (e.g. 2026-12-01, UTC) up to "
+                    "where its regular pull has reached. Records already delivered are sent again. "
+                    "Required unless cancelling.",
     )
     ui_global_options = GlobalUISchemaOptions(order=["study_id", "individual_ids", "start", "cancel"])
 
@@ -250,11 +251,13 @@ class RereadIndividualsConfig(GenericActionConfiguration, ExecutableActionMixin)
             raise ValueError("start is required unless cancel is set")
         return values
 
-    @validator("start")
-    def _start_is_a_date(cls, value):
+    @validator("start", pre=True)
+    def _start_is_a_date(cls, value, values):
         # Only the format is checked here; "in the past" is checked when the action runs.
-        if value is None:
-            return value
+        if values.get("cancel"):
+            return None  # ignored when cancelling, whatever was typed
+        if value is None or value == "":
+            return None
         try:
             parse_date(value)
         except (ValueError, OverflowError, TypeError):

@@ -61,19 +61,24 @@ def reread_key(integration_id: str) -> str:
     return f"movebank:schedule:reread:{integration_id}"
 
 
-# A run that did not succeed stores its outcome only if the entry is still the
-# one it read when it started. KEYS: schedule hash, waiting hash. ARGV:
-# individual id, the rev the run read (0 for no entry), the new entry, TTL, "1"
-# to clear the waiting mark.
-_RECORD_IF_UNCHANGED = """
+# Store a run's outcome. The stored rev always becomes the rev found in Redis
+# plus one, worked out here and not by the caller, so two runs that started from
+# the same entry can never write the same rev. With the "only if unchanged"
+# flag (a run that did not succeed) nothing is written unless the stored rev is
+# still the one the run read at its start.
+# KEYS: schedule hash, waiting hash. ARGV: individual id, the rev the run read
+# (0 for no entry), the new entry as a JSON object without "rev", TTL, "1" to
+# clear the waiting mark, "1" for only-if-unchanged.
+_RECORD_OUTCOME = """
 local current = redis.call('HGET', KEYS[1], ARGV[1])
 local rev = 0
 if current then
   local ok, entry = pcall(cjson.decode, current)
   if ok and type(entry) == 'table' and type(entry.rev) == 'number' then rev = entry.rev end
 end
-if rev ~= tonumber(ARGV[2]) then return 0 end
-redis.call('HSET', KEYS[1], ARGV[1], ARGV[3])
+if ARGV[6] == '1' and rev ~= tonumber(ARGV[2]) then return 0 end
+local entry = string.sub(ARGV[3], 1, -2) .. ', "rev": ' .. string.format('%d', rev + 1) .. '}'
+redis.call('HSET', KEYS[1], ARGV[1], entry)
 redis.call('EXPIRE', KEYS[1], ARGV[4])
 if ARGV[5] == '1' then redis.call('HDEL', KEYS[2], ARGV[1]) end
 return 1
@@ -264,7 +269,8 @@ async def record_outcome(integration_id: str, individual_id: str, *, previous: O
     it only when the entry is still the one it read at its start (`previous`):
     otherwise another run has recorded since, and writing would replace that
     run's success time and event count with stale values and make the bird due
-    again at once."""
+    again at once. Every stored outcome raises the entry's rev by one from the
+    value in Redis at that moment, so no two writes share a rev."""
     try:
         previous = previous or BirdSchedule()
         if outcome == NOTHING_NEW:
@@ -283,25 +289,18 @@ async def record_outcome(integration_id: str, individual_id: str, *, previous: O
             events_seen=events_seen if store_count else previous.events_seen,
             last_outcome=outcome,
             empty_streak=empty_streak,
-            rev=previous.rev + 1,
         )
-        key = schedule_key(integration_id)
-        if not succeeded and outcome != NOT_PULLABLE:
-            stored = await _client().eval(
-                _RECORD_IF_UNCHANGED, 2, key, waiting_key(integration_id),
-                individual_id, previous.rev, json.dumps(asdict(entry)), SCHEDULE_TTL_SECONDS,
-                "1" if clear_waiting else "0")
-            if not stored:
-                logger.info(
-                    f"Pull outcome {outcome} for individual {individual_id} not recorded: "
-                    "another run recorded its outcome first.")
-            return
-        pipe = _client().pipeline(transaction=False)
-        pipe.hset(key, individual_id, json.dumps(asdict(entry)))
-        pipe.expire(key, SCHEDULE_TTL_SECONDS)
-        if clear_waiting:
-            pipe.hdel(waiting_key(integration_id), individual_id)
-        await pipe.execute()
+        fields = asdict(entry)
+        del fields["rev"]  # set by the script: the stored rev plus one
+        only_if_unchanged = not succeeded and outcome != NOT_PULLABLE
+        stored = await _client().eval(
+            _RECORD_OUTCOME, 2, schedule_key(integration_id), waiting_key(integration_id),
+            individual_id, previous.rev, json.dumps(fields), SCHEDULE_TTL_SECONDS,
+            "1" if clear_waiting else "0", "1" if only_if_unchanged else "0")
+        if not stored:
+            logger.info(
+                f"Pull outcome {outcome} for individual {individual_id} not recorded: "
+                "another run recorded its outcome first.")
     except Exception as exc:
         logger.warning(f"Could not record pull outcome for individual {individual_id}: {exc!r}")
 

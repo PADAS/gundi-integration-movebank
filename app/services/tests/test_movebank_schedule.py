@@ -43,15 +43,18 @@ def _stored(entry: BirdSchedule) -> bytes:
     return json.dumps(entry.__dict__).encode()
 
 
-def _written_entry(pipe) -> BirdSchedule:
-    call = pipe.hset.call_args
-    return BirdSchedule(**json.loads(call.args[2]))
+def _written_entry(client) -> BirdSchedule:
+    """The entry of the last recorded outcome, as handed to the script (which
+    adds the rev itself)."""
+    return BirdSchedule(**json.loads(client.eval.await_args.args[6]))
 
 
 def _conditionally_written(client):
     """(entry, expected rev, clear-waiting flag) of the last outcome written
     through the only-if-unchanged script."""
-    args = client.eval.await_args.args  # script, 2, key, waiting key, id, rev, entry, ttl, flag
+    # script, 2, key, waiting key, id, rev read, entry, ttl, clear flag, only-if-unchanged flag
+    args = client.eval.await_args.args
+    assert args[9] == "1"
     return BirdSchedule(**json.loads(args[6])), args[5], args[8]
 
 
@@ -116,13 +119,13 @@ async def test_record_outcome_tracks_empty_streak(mock_redis):
     pipe = mock_redis.pipe
     kw = dict(now=1000, events_seen=5, clear_waiting=False, schedule_enabled=True)
     await record_outcome(INTEGRATION, "b1", previous=None, outcome=NOTHING_NEW, **kw)
-    first = _written_entry(pipe)
+    first = _written_entry(mock_redis)
     assert first.empty_streak == 1
     await record_outcome(INTEGRATION, "b1", previous=first, outcome=NOTHING_NEW, **kw)
-    second = _written_entry(pipe)
+    second = _written_entry(mock_redis)
     assert second.empty_streak == 2
     await record_outcome(INTEGRATION, "b1", previous=second, outcome=FETCHED, **kw)
-    third = _written_entry(pipe)
+    third = _written_entry(mock_redis)
     assert third.empty_streak == 0
     await record_outcome(INTEGRATION, "b1", previous=second, outcome=NO_SLOT, **kw)
     assert _conditionally_written(mock_redis)[0].empty_streak == 2
@@ -133,14 +136,15 @@ async def test_record_outcome_success_stores_count_and_clears_waiting(mock_redis
     pipe = mock_redis.pipe
     await record_outcome(INTEGRATION, "b1", previous=None, outcome=FETCHED, now=1000,
                          events_seen=42, clear_waiting=True, schedule_enabled=True)
-    written = _written_entry(pipe)
+    written = _written_entry(mock_redis)
     assert written.events_seen == 42
     assert written.last_success_at == 1000
     assert written.last_outcome == FETCHED
     assert 1000 + 3600 * 0.8 <= written.due_at <= 4600
-    pipe.hdel.assert_called_once_with(movebank_schedule.waiting_key(INTEGRATION), "b1")
-    assert pipe.hset.call_args.args[0] == movebank_schedule.schedule_key(INTEGRATION)
-    assert pipe.expire.call_count >= 1
+    args = mock_redis.eval.await_args.args
+    assert args[2:5] == (movebank_schedule.schedule_key(INTEGRATION),
+                         movebank_schedule.waiting_key(INTEGRATION), "b1")
+    assert args[7:] == (movebank_schedule.SCHEDULE_TTL_SECONDS, "1", "0")  # TTL, clear waiting, unconditional
 
 
 @pytest.mark.asyncio
@@ -164,7 +168,7 @@ async def test_changed_count_is_not_due_again_after_a_successful_pull(mock_redis
     await record_outcome(INTEGRATION, "b1", previous=_entry(due_at=0, events_seen=5),
                          outcome=NOTHING_NEW, now=1000, events_seen=7,
                          clear_waiting=True, schedule_enabled=True)
-    written = _written_entry(pipe)
+    written = _written_entry(mock_redis)
     assert not is_due(written, now=1001, number_of_events=7, forced=False, schedule_enabled=True)
 
 
@@ -214,6 +218,7 @@ async def test_read_schedule_returns_empty_on_redis_error(mock_redis, caplog):
 @pytest.mark.asyncio
 async def test_writes_swallow_redis_errors(mock_redis, caplog):
     mock_redis.pipe.execute = AsyncMock(side_effect=redis_errors.RedisError("down"))
+    mock_redis.eval = AsyncMock(side_effect=redis_errors.RedisError("down"))
     with caplog.at_level(logging.WARNING):
         await record_outcome(INTEGRATION, "b1", previous=None, outcome=FETCHED, now=1,
                              events_seen=1, clear_waiting=True, schedule_enabled=True)
@@ -242,7 +247,7 @@ async def test_not_pullable_stores_the_listing_count_so_it_is_not_due_every_tick
     pipe = mock_redis.pipe
     await record_outcome(INTEGRATION, "b1", previous=None, outcome=NOT_PULLABLE, now=1000,
                          events_seen=12, clear_waiting=True, schedule_enabled=True)
-    written = _written_entry(pipe)
+    written = _written_entry(mock_redis)
     assert written.events_seen == 12
     assert written.due_at == 1000 + 3600
     assert not is_due(written, now=1000 + 60, number_of_events=12, forced=False, schedule_enabled=True)
@@ -277,7 +282,7 @@ async def test_entry_with_numeric_strings_is_coerced(mock_redis):
 
 @pytest.mark.asyncio
 async def test_record_outcome_never_raises(mock_redis, caplog):
-    mock_redis.pipe.execute = AsyncMock(side_effect=RuntimeError("not a redis error"))
+    mock_redis.eval = AsyncMock(side_effect=RuntimeError("not a redis error"))
     with caplog.at_level(logging.WARNING):
         await record_outcome(INTEGRATION, "b1", previous=None, outcome=FETCHED, now=1,
                              events_seen=1, clear_waiting=True, schedule_enabled=True)
@@ -321,8 +326,9 @@ async def test_an_unsuccessful_outcome_is_stored_only_if_the_entry_is_unchanged(
     await record_outcome(INTEGRATION, "b1", previous=prev, outcome=outcome, now=1000,
                          events_seen=None, clear_waiting=True, schedule_enabled=True)
     written, expected_rev, clear_flag = _conditionally_written(mock_redis)
-    assert (expected_rev, written.rev, clear_flag) == (3, 4, "1")
-    assert mock_redis.eval.await_args.args[0] == movebank_schedule._RECORD_IF_UNCHANGED
+    assert (expected_rev, clear_flag) == (3, "1")
+    assert "rev" not in json.loads(mock_redis.eval.await_args.args[6])  # the script sets it
+    assert mock_redis.eval.await_args.args[0] == movebank_schedule._RECORD_OUTCOME
     mock_redis.pipe.hset.assert_not_called()
 
 
@@ -338,11 +344,13 @@ async def test_an_unsuccessful_outcome_that_lost_the_race_is_dropped_quietly(moc
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", [FETCHED, NOTHING_NEW, NOT_PULLABLE])
-async def test_a_successful_outcome_is_always_stored_and_raises_the_rev(mock_redis, outcome):
+async def test_a_successful_outcome_is_always_stored(mock_redis, outcome):
     await record_outcome(INTEGRATION, "b1", previous=_entry(rev=3), outcome=outcome, now=1000,
                          events_seen=7, clear_waiting=True, schedule_enabled=True)
-    assert _written_entry(mock_redis.pipe).rev == 4
-    mock_redis.eval.assert_not_awaited()
+    args = mock_redis.eval.await_args.args
+    assert args[0] == movebank_schedule._RECORD_OUTCOME
+    assert args[9] == "0"  # stored whatever the entry is now
+    assert "rev" not in json.loads(args[6])  # the script sets it: stored rev plus one
 
 
 @pytest.mark.asyncio

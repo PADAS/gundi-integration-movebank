@@ -261,3 +261,18 @@ def test_reread_config_needs_a_start_unless_cancelling():
     config = RereadIndividualsConfig(study_id="12345", individual_ids=["1"], cancel=True)
     assert config.cancel is True and config.start is None
     assert RereadIndividualsConfig(study_id="12345", individual_ids=["1"], start="2026-12-01").cancel is False
+
+
+@pytest.mark.parametrize("start", ["", "not a date", None])
+def test_reread_config_ignores_the_start_when_cancelling(start):
+    from app.actions.configurations import RereadIndividualsConfig
+    config = RereadIndividualsConfig(study_id="12345", individual_ids=["1"], start=start, cancel=True)
+    assert config.cancel is True and config.start is None
+
+
+def test_reread_config_still_rejects_a_bad_start_when_not_cancelling():
+    from app.actions.configurations import RereadIndividualsConfig
+    with pytest.raises(ValueError, match="start must be a date"):
+        RereadIndividualsConfig(study_id="12345", individual_ids=["1"], start="not a date")
+    with pytest.raises(ValueError, match="start is required unless cancel is set"):
+        RereadIndividualsConfig(study_id="12345", individual_ids=["1"], start="")
