@@ -105,6 +105,23 @@ def mock_schedule(mocker):
             await ns.clear_forced(integration_id, individual_id)
         return True
 
+    # The per-bird "pull in flight" marker: (integration id, individual id) ->
+    # the token of the run that holds it. Like the real scripts, a claim with
+    # the holder's own token succeeds and a release removes only its own marker.
+    ns.markers = {}
+
+    async def claim_pull(integration_id, individual_id, *, token, ttl_seconds):
+        return ns.markers.setdefault((str(integration_id), individual_id), token) == token
+
+    async def release_pull(integration_id, individual_id, *, token):
+        if ns.markers.get((str(integration_id), individual_id)) != token:
+            return False
+        del ns.markers[(str(integration_id), individual_id)]
+        return True
+
+    ns.claim_pull = mocker.patch(f"{target}.claim_pull", AsyncMock(side_effect=claim_pull))
+    ns.release_pull = mocker.patch(f"{target}.release_pull", AsyncMock(side_effect=release_pull))
+
     ns.read_reread = mocker.patch(f"{target}.read_reread", AsyncMock(side_effect=read_reread))
     ns.swap_reread = mocker.patch(f"{target}.swap_reread", AsyncMock(side_effect=swap_reread))
     return ns

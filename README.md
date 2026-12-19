@@ -20,8 +20,11 @@ This is Gundi's integration for pulling data from Movebank Studies.
   and then skips; the bird stays due and is tried again on a later tick.
   Only one pull per bird runs at a time: a second one that starts while the
   first is still running skips as `already_running`. The marker behind this
-  expires two minutes after the action time limit (11 minutes by default), so
-  a run that died cannot block a bird for longer.
+  belongs to the run that set it and expires two minutes after the action time
+  limit (11 minutes by default). A run that dies without removing its marker
+  therefore delays that bird by about 20 minutes, not 10: the marker outlives
+  the next 10-minute cycle, whose trigger skips as `already_running`, and the
+  bird is pulled on the cycle after.
 - **backfill** (executable) — operator-triggered historical load for a study,
   processed **newest-first**: recent history reaches EarthRanger before older
   data. Works on a fresh integration and on one that already has collection

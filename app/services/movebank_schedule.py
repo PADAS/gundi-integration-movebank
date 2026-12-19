@@ -61,6 +61,10 @@ def reread_key(integration_id: str) -> str:
     return f"movebank:schedule:reread:{integration_id}"
 
 
+def pull_marker_key(integration_id: str, individual_id: str) -> str:
+    return f"movebank:schedule:pulling:{integration_id}:{individual_id}"
+
+
 # Store a run's outcome. The stored rev always becomes the rev found in Redis
 # plus one, worked out here and not by the caller, so two runs that started from
 # the same entry can never write the same rev. With the "only if unchanged"
@@ -356,3 +360,43 @@ async def swap_reread(integration_id: str, individual_id: str, *, expected: Opti
         _SWAP_REREAD, 2, reread_key(integration_id), forced_key(integration_id),
         individual_id, expected or "", new or "", SCHEDULE_TTL_SECONDS)
     return bool(swapped)
+
+
+# The "pull in flight" marker: one key per bird, holding the token of the run
+# that claimed it. KEYS[1]=marker key. ARGV: token, lifetime in seconds.
+# Returns 1 when this token holds the marker afterwards. A claim repeated with
+# the holder's own token succeeds, so a claim whose reply was lost can be asked
+# again without the run mistaking its own marker for another run's.
+_CLAIM_PULL = """
+if redis.call('SET', KEYS[1], ARGV[1], 'NX', 'EX', ARGV[2]) then
+    return 1
+end
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return 1
+end
+return 0
+"""
+
+# Remove the marker only while it still holds this token, so a run that
+# outlived its marker cannot remove the marker of a later run.
+_RELEASE_PULL = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+
+
+async def claim_pull(integration_id: str, individual_id: str, *, token: str, ttl_seconds: int) -> bool:
+    """Claim the bird for the run identified by `token`, for at most
+    `ttl_seconds`. False when another run holds it. Raises on a Redis error."""
+    claimed = await _client().eval(
+        _CLAIM_PULL, 1, pull_marker_key(integration_id, individual_id), token, ttl_seconds)
+    return bool(claimed)
+
+
+async def release_pull(integration_id: str, individual_id: str, *, token: str) -> bool:
+    """Remove the bird's marker if the run identified by `token` still holds
+    it. False when it held none. Raises on a Redis error."""
+    removed = await _client().eval(_RELEASE_PULL, 1, pull_marker_key(integration_id, individual_id), token)
+    return bool(removed)

@@ -145,3 +145,26 @@ async def test_unforcing_with_no_request_does_not_touch_a_request_queued_meanwhi
         assert not await swap_reread(integration_id, "b", expected=None, new=None)
         assert await read_reread(integration_id, "b") == request
         assert (await read_bird(integration_id, "b"))[1] is True
+
+
+@pytest.mark.asyncio
+async def test_pull_marker_belongs_to_the_run_that_claimed_it():
+    async with real_schedule() as integration_id:
+        client = movebank_schedule._shared_client
+        key = movebank_schedule.pull_marker_key(integration_id, "b")
+        try:
+            assert await movebank_schedule.claim_pull(integration_id, "b", token="run-a", ttl_seconds=660) is True
+            assert 0 < await client.ttl(key) <= 660
+            # Another run is refused; the holder asking again (a retried claim) is not.
+            assert await movebank_schedule.claim_pull(integration_id, "b", token="run-b", ttl_seconds=660) is False
+            assert await movebank_schedule.claim_pull(integration_id, "b", token="run-a", ttl_seconds=660) is True
+            # Only the holder can remove it.
+            assert await movebank_schedule.release_pull(integration_id, "b", token="run-b") is False
+            assert await client.exists(key) == 1
+            assert await movebank_schedule.release_pull(integration_id, "b", token="run-a") is True
+            assert await client.exists(key) == 0
+            # Removing a marker that is not there does nothing.
+            assert await movebank_schedule.release_pull(integration_id, "b", token="run-a") is False
+            assert await movebank_schedule.claim_pull(integration_id, "b", token="run-b", ttl_seconds=660) is True
+        finally:
+            await client.delete(key)

@@ -377,24 +377,6 @@ def mock_state_store(mocker, mock_schedule):
     manager.set_state = AsyncMock(side_effect=set_state)
     manager.delete_state = AsyncMock(side_effect=delete_state)
 
-    # Set-if-absent markers (e.g. the per-bird "pull in flight" marker) live
-    # apart from saved state, so tests that compare the store are not disturbed.
-    markers = set()
-    mock_schedule.markers = markers
-
-    async def set_if_absent(integration_id, action_id, *, ttl_seconds, source_id="no-source"):
-        key = (str(integration_id), action_id, source_id)
-        if key in markers:
-            return False
-        markers.add(key)
-        return True
-
-    async def delete_state_and_marker(integration_id, action_id, source_id="no-source"):
-        markers.discard((str(integration_id), action_id, source_id))
-        await delete_state(integration_id, action_id, source_id)
-
-    manager.set_if_absent = AsyncMock(side_effect=set_if_absent)
-    manager.delete_state = AsyncMock(side_effect=delete_state_and_marker)
     return store
 
 
@@ -5995,20 +5977,14 @@ async def test_reread_shares_the_run_budget_and_pauses_when_it_runs_out(
 # --- One pull per bird at a time (the "pull in flight" marker) ---
 
 def _marker_key(integration):
-    return (str(integration.id), "pull_in_flight", "111")
-
-
-def _marker_deletes(integration):
-    from app.actions import handlers
-    return [c for c in handlers.state_manager.delete_state.await_args_list
-            if c.args[1] == "pull_in_flight" or c.kwargs.get("action_id") == "pull_in_flight"]
+    return (str(integration.id), "111")
 
 
 @pytest.mark.asyncio
 async def test_second_pull_of_a_bird_is_skipped_as_already_running(
         mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
 ):
-    mock_schedule.markers.add(_marker_key(integration))
+    mock_schedule.markers[_marker_key(integration)] = "another-run"
     send = mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
     mock_movebank_client.get_individual_events_by_time = MagicMock()
 
@@ -6020,7 +5996,7 @@ async def test_second_pull_of_a_bird_is_skipped_as_already_running(
     assert not send.called
     assert not mock_movebank_client.get_individual_events_by_time.called
     assert _marker_key(integration) in mock_schedule.markers  # the running pull's marker is left alone
-    assert _marker_deletes(integration) == []
+    assert mock_schedule.release_pull.await_args_list == []
 
 
 @pytest.mark.asyncio
@@ -6035,9 +6011,8 @@ async def test_marker_set_with_ttl_and_removed_after_a_pull(
     result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
 
     assert result["observations_sent"] == 1
-    handlers.state_manager.set_if_absent.assert_awaited_once_with(
-        str(integration.id), "pull_in_flight", ttl_seconds=660, source_id="111")
-    assert len(_marker_deletes(integration)) == 1
+    mock_schedule.claim_pull.assert_awaited_once_with(str(integration.id), "111", token=ANY, ttl_seconds=660)
+    assert len(mock_schedule.release_pull.await_args_list) == 1
     assert _marker_key(integration) not in mock_schedule.markers
 
 
@@ -6054,8 +6029,7 @@ async def test_marker_outlives_a_raised_action_time_limit(
 
     await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
 
-    handlers.state_manager.set_if_absent.assert_awaited_once_with(
-        str(integration.id), "pull_in_flight", ttl_seconds=1020, source_id="111")
+    mock_schedule.claim_pull.assert_awaited_once_with(str(integration.id), "111", token=ANY, ttl_seconds=1020)
 
 
 @pytest.mark.asyncio
@@ -6083,7 +6057,7 @@ async def test_marker_removed_after_no_slot_skip_error_and_cancellation(
         with pytest.raises(raised):
             await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
 
-    assert len(_marker_deletes(integration)) == 1
+    assert len(mock_schedule.release_pull.await_args_list) == 1
     assert _marker_key(integration) not in mock_schedule.markers
 
 
@@ -6099,16 +6073,15 @@ async def test_not_due_bird_does_not_touch_the_marker(
         integration=integration, action_config=_sub_action_config(number_of_events_at_trigger=120))
 
     assert result == {"skipped": "not_due"}
-    assert not handlers.state_manager.set_if_absent.called
-    assert _marker_deletes(integration) == []
+    assert not mock_schedule.claim_pull.called
+    assert mock_schedule.release_pull.await_args_list == []
 
 
 @pytest.mark.asyncio
 async def test_redis_error_setting_the_marker_does_not_stop_the_pull(
         mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
 ):
-    from app.actions import handlers
-    handlers.state_manager.set_if_absent = AsyncMock(side_effect=ConnectionError("redis down"))
+    mock_schedule.claim_pull.side_effect = ConnectionError("redis down")
     mock_movebank_client.get_individual_events_by_time = make_events_generator(
         [_gps_event(100, "2026-01-01 10:00:00.000")])
     mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
@@ -6116,21 +6089,109 @@ async def test_redis_error_setting_the_marker_does_not_stop_the_pull(
     result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
 
     assert result["observations_sent"] == 1
-    assert _marker_deletes(integration) == []  # it never held the marker, so it removes none
+    # The schedule is not read a second time when the marker could not be set.
+    assert mock_schedule.read_bird.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [ConnectionError("reply lost"), asyncio.CancelledError()])
+async def test_marker_set_by_an_interrupted_claim_is_removed(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule, error
+):
+    # Redis stored the marker, but the run never got the answer: the reply was
+    # lost, or the task was cancelled. The marker must not outlive the run.
+    async def _stored_then_interrupted(integration_id, individual_id, *, token, ttl_seconds):
+        mock_schedule.markers[(integration_id, individual_id)] = token
+        raise error
+    mock_schedule.claim_pull.side_effect = _stored_then_interrupted
+    mock_movebank_client.get_individual_events_by_time = make_events_generator(
+        [_gps_event(100, "2026-01-01 10:00:00.000")])
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    if isinstance(error, asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError):
+            await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+    else:
+        # A lost reply is not another run's marker: the bird is still pulled.
+        result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+        assert result["observations_sent"] == 1
+
+    assert _marker_key(integration) not in mock_schedule.markers
+
+
+@pytest.mark.asyncio
+async def test_a_run_never_removes_another_runs_marker(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    # This run's marker expired mid-pull and a later run claimed the bird.
+    def _fetch(*a, **k):
+        mock_schedule.markers[_marker_key(integration)] = "a-later-run"
+        return make_events_generator([])(*a, **k)
+    mock_movebank_client.get_individual_events_by_time = _fetch
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    claim_token = mock_schedule.claim_pull.await_args.kwargs["token"]
+    mock_schedule.release_pull.assert_awaited_once_with(str(integration.id), "111", token=claim_token)
+    assert mock_schedule.markers[_marker_key(integration)] == "a-later-run"
+
+
+@pytest.mark.asyncio
+async def test_each_run_claims_with_its_own_token(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    mock_movebank_client.get_individual_events_by_time = make_events_generator([])
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+    await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    first, second = (c.kwargs["token"] for c in mock_schedule.claim_pull.await_args_list)
+    assert first and second and first != second
+
+
+@pytest.mark.asyncio
+async def test_bird_pulled_while_this_run_claimed_it_is_not_pulled_again(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    # Another run finished between this run's due check and its claim: the
+    # schedule, read again once the bird is claimed, says it is no longer due.
+    from app.services.movebank_schedule import BirdSchedule
+    mock_schedule.read_bird.side_effect = [
+        (None, False), (BirdSchedule(due_at=time.time() + 3600, events_seen=120), False)]
+    mock_movebank_client.get_individual_events_by_time = MagicMock()
+
+    result = await action_pull_events_for_individual(
+        integration=integration, action_config=_sub_action_config(number_of_events_at_trigger=120))
+
+    assert result == {"skipped": "not_due"}
+    assert not mock_movebank_client.get_individual_events_by_time.called
+    assert not mock_schedule.record_outcome.called
+    assert mock_schedule.clear_waiting.called
+    assert _marker_key(integration) not in mock_schedule.markers
+
+
+@pytest.mark.asyncio
+async def test_outcome_is_recorded_against_the_schedule_read_after_the_claim(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    from app.services.movebank_schedule import BirdSchedule
+    fresh = BirdSchedule(due_at=time.time() - 60, events_seen=100)
+    mock_schedule.read_bird.side_effect = [(None, False), (fresh, False)]
+    mock_movebank_client.get_individual_events_by_time = make_events_generator([])
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    assert mock_schedule.record_outcome.await_args.kwargs["previous"] is fresh
 
 
 @pytest.mark.asyncio
 async def test_error_removing_the_marker_does_not_fail_the_pull(
         mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
 ):
-    from app.actions import handlers
-    plain_delete = handlers.state_manager.delete_state.side_effect
-
-    async def _delete(integration_id, action_id, source_id="no-source"):
-        if action_id == "pull_in_flight":
-            raise ConnectionError("redis down")
-        await plain_delete(integration_id, action_id, source_id)
-    handlers.state_manager.delete_state = AsyncMock(side_effect=_delete)
+    mock_schedule.release_pull.side_effect = ConnectionError("redis down")
     mock_movebank_client.get_individual_events_by_time = make_events_generator(
         [_gps_event(100, "2026-01-01 10:00:00.000")])
     mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
@@ -6148,7 +6209,7 @@ async def test_already_running_keeps_a_queued_reread(
     mock_schedule.read_bird.return_value = (BirdSchedule(due_at=time.time() + 3600, events_seen=120), True)
     _seed_reread(mock_state_store, integration)
     request_before = dict(mock_state_store[(str(integration.id), "reread_request", "111")])
-    mock_schedule.markers.add(_marker_key(integration))
+    mock_schedule.markers[_marker_key(integration)] = "another-run"
 
     result = await action_pull_events_for_individual(
         integration=integration, action_config=_sub_action_config(number_of_events_at_trigger=120))
@@ -6165,7 +6226,7 @@ async def test_already_running_keeps_the_waiting_mark(
 ):
     # A marker left behind by a run that died: the bird skips until it expires,
     # and stays marked as waiting so the overdue warning still counts it.
-    mock_schedule.markers.add(_marker_key(integration))
+    mock_schedule.markers[_marker_key(integration)] = "another-run"
 
     result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
 
@@ -6179,7 +6240,7 @@ async def test_marker_applies_with_the_schedule_switched_off(
         mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
 ):
     mocker.patch("app.actions.handlers.settings.PULL_SCHEDULE_ENABLED", False)
-    mock_schedule.markers.add(_marker_key(integration))
+    mock_schedule.markers[_marker_key(integration)] = "another-run"
 
     result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
 

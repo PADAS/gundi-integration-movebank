@@ -588,62 +588,82 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
     # The per-bird schedule says whether this bird is due. A Redis failure reads
     # as "no entry" (due), so the schedule can never skip a pull.
     entry, forced = await movebank_schedule.read_bird(integration_id, ind.id)
-    events_at_trigger = action_config.number_of_events_at_trigger
-    if entry is not None and not movebank_schedule.is_due(
-            entry, now=time.time(), number_of_events=events_at_trigger,
-            forced=forced, schedule_enabled=settings.PULL_SCHEDULE_ENABLED):
-        logger.info(f"Skipping individual {log_reference}: not due yet.")
-        # Not due means it was served recently: it is not waiting for a pull.
-        await movebank_schedule.clear_waiting(integration_id, ind.id)
-        return {"skipped": "not_due"}
+    if not _bird_is_due(entry, forced, action_config):
+        return await _skip_not_due(integration_id, ind.id, log_reference)
 
     # One pull per bird at a time. A pull can wait for a connection slot, so the
     # next tick's trigger or a redelivered command can arrive while it is still
     # running; a second run would read the same cursor and send the same fixes.
-    holds_marker = await _mark_pull_in_flight(integration_id, ind.id, log_reference)
-    if holds_marker is False:
-        # The running pull records its own outcome: nothing is recorded here, and
-        # the waiting mark, a queued re-read and the forced flag are left as they are.
-        logger.info(f"Skipping individual {log_reference}: a pull of it is already running.")
-        return {"skipped": "already_running"}
+    token = uuid.uuid4().hex
+    claimed = None
     try:
+        # Claimed inside the try: a cancellation that lands while the marker is
+        # being set must still remove it.
+        claimed = await _mark_pull_in_flight(integration_id, ind.id, token, log_reference)
+        if claimed is False:
+            # The running pull records its own outcome: nothing is recorded here, and
+            # the waiting mark, a queued re-read and the forced flag are left as they are.
+            logger.info(f"Skipping individual {log_reference}: a pull of it is already running.")
+            return {"skipped": "already_running"}
+        if claimed:
+            # Another run may have pulled this bird between the due check above
+            # and the claim. Now that no other run can, read the schedule again:
+            # it says whether the bird is still due, and it is the entry this
+            # run's outcome must be recorded against.
+            entry, forced = await movebank_schedule.read_bird(integration_id, ind.id)
+            if not _bird_is_due(entry, forced, action_config):
+                return await _skip_not_due(integration_id, ind.id, log_reference)
         return await _pull_due_individual(integration, action_config, entry=entry, forced=forced)
     finally:
-        if holds_marker:
-            await _clear_pull_in_flight(integration_id, ind.id, log_reference)
+        # Also when the claim failed or was interrupted (None): Redis may have
+        # stored the marker all the same, and only this run's own is removed.
+        if claimed is not False:
+            await _clear_pull_in_flight(integration_id, ind.id, token, log_reference)
 
 
-PULL_IN_FLIGHT_ACTION_ID = "pull_in_flight"
+def _bird_is_due(entry, forced: bool, action_config: PullEventsForIndividualConfig) -> bool:
+    return entry is None or movebank_schedule.is_due(
+        entry, now=time.time(), number_of_events=action_config.number_of_events_at_trigger,
+        forced=forced, schedule_enabled=settings.PULL_SCHEDULE_ENABLED)
+
+
+async def _skip_not_due(integration_id: str, individual_id: str, log_reference: str) -> dict:
+    logger.info(f"Skipping individual {log_reference}: not due yet.")
+    # Not due means it was served recently: it is not waiting for a pull.
+    await movebank_schedule.clear_waiting(integration_id, individual_id)
+    return {"skipped": "not_due"}
+
+
 # How much longer than the action time limit the marker lives.
 PULL_IN_FLIGHT_TTL_MARGIN_SECONDS = 120
 
 
 def _pull_in_flight_ttl_seconds() -> int:
     """The marker's lifetime: the action time limit plus a margin (660 s by
-    default). It follows the limit so the marker outlives any run that set it;
-    a run that outlived its marker would remove the marker of a later run. A
-    run that died without removing it blocks the bird for no more than this."""
+    default), so it normally outlives the run that set it. A run that died
+    without removing it blocks the bird for no more than this."""
     return settings.MAX_ACTION_EXECUTION_TIME + PULL_IN_FLIGHT_TTL_MARGIN_SECONDS
 
 
-async def _mark_pull_in_flight(integration_id: str, individual_id: str, log_reference: str) -> Optional[bool]:
-    """Claim the bird for this run. True: this run holds the marker and must
-    remove it. False: another run holds it. None: Redis could not say, so the
+async def _mark_pull_in_flight(
+        integration_id: str, individual_id: str, token: str, log_reference: str) -> Optional[bool]:
+    """Claim the bird for the run identified by `token`. True: this run holds
+    the marker. False: another run holds it. None: Redis could not say, so the
     pull goes ahead unmarked (the guard must never be why a bird is not pulled)."""
     try:
-        return await state_manager.set_if_absent(
-            integration_id, PULL_IN_FLIGHT_ACTION_ID,
-            ttl_seconds=_pull_in_flight_ttl_seconds(), source_id=individual_id)
+        return await movebank_schedule.claim_pull(
+            integration_id, individual_id, token=token, ttl_seconds=_pull_in_flight_ttl_seconds())
     except Exception as exc:
         logger.warning(f"Could not set the pull-in-flight marker for {log_reference}; pulling without it: {exc!r}")
         return None
 
 
-async def _clear_pull_in_flight(integration_id: str, individual_id: str, log_reference: str) -> None:
-    """Remove this run's marker. Never raises: a marker that cannot be removed
-    expires on its own, and must not turn a finished pull into a failure."""
+async def _clear_pull_in_flight(integration_id: str, individual_id: str, token: str, log_reference: str) -> None:
+    """Remove this run's marker, and only this run's. Never raises: a marker
+    that cannot be removed expires on its own, and must not turn a finished
+    pull into a failure."""
     try:
-        await state_manager.delete_state(integration_id, PULL_IN_FLIGHT_ACTION_ID, source_id=individual_id)
+        await movebank_schedule.release_pull(integration_id, individual_id, token=token)
     except Exception as exc:
         logger.warning(
             f"Could not remove the pull-in-flight marker for {log_reference} "

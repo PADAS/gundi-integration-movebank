@@ -78,17 +78,23 @@ milliseconds, so an overlap is unlikely. A pull that waits 30 seconds can still
 be running when the next cycle's trigger or a Pub/Sub redelivery arrives.
 
 - At the start of a bird pull, after the due check, set a per-bird marker in
-  Redis with `state_manager.set_if_absent` (action id `pull_in_flight`, source
-  id the individual).
+  Redis (`movebank_schedule.claim_pull`) holding a token unique to the run. A
+  claim repeated with the same token succeeds, so a lost reply is never read as
+  another run's marker.
+- Once the marker is held, read the schedule again and skip as `not_due` if
+  another run pulled the bird in the meantime. The outcome is recorded against
+  this second reading.
 - If the marker is already there, return `{"skipped": "already_running"}`. Record
   no schedule outcome and leave the waiting mark alone: the running pull records
   its own.
-- Remove the marker when the pull ends, on every exit including an error or a
-  cancelled task.
+- Remove the marker when the pull ends, on every exit including an error, a
+  cancelled task and a claim that was interrupted. Only the run whose token the
+  marker holds can remove it.
 - The marker expires 120 seconds after the action time limit
   (`MAX_ACTION_EXECUTION_TIME`, 540 by default, so 660 seconds), so it outlives
   any run that set it and a crashed instance cannot block a bird for longer
-  than that.
+  than that. Because 660 seconds is longer than the 600-second cycle, a crashed
+  run delays its bird by about 20 minutes (accepted).
 - If Redis fails when setting the marker, the pull goes ahead. The guard must
   never be the reason a bird is not pulled.
 
