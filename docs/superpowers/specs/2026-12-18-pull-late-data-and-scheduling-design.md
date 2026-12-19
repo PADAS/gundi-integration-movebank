@@ -221,6 +221,16 @@ for no data. Also from that review: the re-read action rejects a study other
 than the one the connection pulls, and a re-read start is moved up to the
 bird's first Movebank record.
 
+PR review, fourth round (2026-12-19), both about the GPS settling re-read:
+- The margin is read with the first GPS query of a run and again before any
+  later window that returned GPS records is sent (one extra query for such a
+  window; empty windows cost nothing). Reading it only once per run lost a
+  late fix that reached Movebank between two windows: the later window lifted
+  the event-id cursor past it.
+- Late fixes kept from the margin do not count towards the per-window record
+  cap. Counting them shrank the pull window, which was then read as a denser
+  tag and cut the margin short of those same fixes.
+
 Second code review (2026-12-18):
 - The re-read action has a `cancel` option that removes queued requests, and
   it rejects a connection whose scheduled pulling is turned off.

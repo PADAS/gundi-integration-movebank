@@ -98,7 +98,10 @@ another service owns.
 - `ACCESSORY_SETTLING_HOURS` (default 12) — how far back accessory-measurements
   queries re-read, since those records can arrive hours late.
 - `GPS_SETTLING_HOURS` (default 72) — how far back GPS queries re-read, so fixes
-  that reach Movebank late with earlier timestamps are not skipped.
+  that reach Movebank late with earlier timestamps are not skipped. The margin
+  is read with the first GPS query of a run, and again before any later window
+  that returned GPS records is sent. Late fixes found there do not count
+  towards `MAX_RECORDS_PER_PULL_WINDOW` and never shrink the pull window.
 - `SETTLING_MAX_EVENTS` (default 5000) — caps the GPS re-read for dense tags:
   the margin shrinks to the time this many events span at the tag's rate (the
   faster of its lifetime average and the rate its reduced pull window implies).

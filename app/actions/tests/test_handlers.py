@@ -900,7 +900,18 @@ async def test_pull_events_respects_max_records_cap(
     # 15-day lookback with the default 5-day window => 3 windows would run,
     # but 1200 events per window crosses the 2000 cap after window 2.
     gen, calls = make_counting_events_generator(1200)
-    mock_movebank_client.get_individual_events_by_time = gen
+    margin_reads = []
+
+    async def _forward_windows_only(**kwargs):
+        # The counting generator ignores the range it is asked for. The second
+        # window's settling re-read (which ends at the cursor, far in the past)
+        # has nothing new to return.
+        if kwargs["timestamp_end"] < datetime.now(tz=timezone.utc) - timedelta(days=30):
+            margin_reads.append(kwargs)
+            return
+        async for event in gen(**kwargs):
+            yield event
+    mock_movebank_client.get_individual_events_by_time = _forward_windows_only
     mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
 
     result = await action_pull_events_for_individual(
@@ -909,6 +920,7 @@ async def test_pull_events_respects_max_records_cap(
     )
     assert result["observations_sent"] == 2400
     assert calls["count"] == 2  # third window never ran
+    assert len(margin_reads) == 1  # the second window re-read the margin before sending
 
 
 def make_sized_events_generator(sizes):
@@ -4786,18 +4798,19 @@ async def test_pull_overflowing_first_window_keeps_the_gps_margin_for_the_retry(
     late = _gps_event(900, _fmt(cursor_ts - timedelta(hours=1)))
     newer = [_gps_event(501, _fmt(cursor_ts + timedelta(days=1))),
              _gps_event(502, _fmt(cursor_ts + timedelta(days=2))),
-             _gps_event(503, _fmt(cursor_ts + timedelta(days=4, hours=12)))]
+             _gps_event(503, _fmt(cursor_ts + timedelta(days=3))),
+             _gps_event(504, _fmt(cursor_ts + timedelta(days=4, hours=12)))]
     gen, calls = _movebank_records([late, *newer])
     mock_movebank_client.get_individual_events_by_time = gen
     mock_send = mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
 
     result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
 
-    # The first window (4 records) was discarded; the retry re-read the margin.
+    # The first window (4 records newer than the cursor) was discarded; the
+    # retry re-read the margin.
     assert calls[0]["timestamp_start"] == cursor_ts - timedelta(hours=72)
     assert calls[1]["timestamp_start"] == cursor_ts - timedelta(hours=72)
-    assert all(c["timestamp_start"] >= cursor_ts for c in calls[2:])
-    assert result["observations_sent"] == 4
+    assert result["observations_sent"] == 5
     sent_at = {obs["recorded_at"] for call in mock_send.await_args_list for obs in call.kwargs["observations"]}
     assert (cursor_ts - timedelta(hours=1)).isoformat() in sent_at
 
@@ -5311,3 +5324,64 @@ async def test_gps_margin_is_sized_from_a_reduced_window_not_only_the_lifetime_r
     gps_calls = [c for c in calls if c["sensor_type_ids"] == [653]]
     # 2000 per 30 min = 4000 events/hour, so 5000 events span 1.25 hours.
     assert gps_calls[0]["timestamp_start"] == cursor_ts - timedelta(hours=1.25)
+
+
+@pytest.mark.asyncio
+async def test_a_late_fix_arriving_between_two_windows_of_a_run_is_not_lost(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store
+):
+    # Window 1 sends id 101. Then a late fix (id 102, timestamp behind the cursor)
+    # reaches Movebank. Window 2 holds id 103, which lifts the id cursor past 102:
+    # the margin is re-read before window 2 is sent, so 102 goes out with it.
+    cursor_ts = (datetime.now(tz=timezone.utc) - timedelta(days=10)).replace(microsecond=0)
+    _seed_gps_cursor(mock_state_store, integration, cursor_ts, 100)
+    records = [_gps_event(101, _fmt(cursor_ts + timedelta(days=1))),
+               _gps_event(103, _fmt(cursor_ts + timedelta(days=6)))]
+    gen, calls = _movebank_records(records)
+    mock_movebank_client.get_individual_events_by_time = gen
+    late_ts = cursor_ts - timedelta(hours=1)
+    sent = []
+
+    async def _send(observations, **kwargs):
+        if not sent:  # right after window 1 went out
+            records.append(_gps_event(102, _fmt(late_ts)))
+        sent.extend(observations)
+        return []
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", side_effect=_send)
+
+    result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    assert result["observations_sent"] == 3
+    assert late_ts.isoformat() in {obs["recorded_at"] for obs in sent}
+    gps_state = IndividualState.parse_obj(
+        mock_state_store[(str(integration.id), "pull_events_for_individual", "111")]).get_sensor_state(653)
+    assert gps_state.highest_event_id == 103
+    # Window 2's margin re-read ends at the cursor as it stood after window 1.
+    margin_reads = [c for c in calls[1:] if c["timestamp_end"] == cursor_ts + timedelta(days=1)]
+    assert len(margin_reads) == 1
+    assert margin_reads[0]["timestamp_start"] == cursor_ts + timedelta(days=1) - timedelta(hours=72)
+
+
+@pytest.mark.asyncio
+async def test_late_fixes_in_the_margin_do_not_shrink_the_pull_window(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store
+):
+    # Five late fixes behind the cursor and one new one, with a cap of 3 per
+    # window. The late ones are not this window's density: nothing is shrunk or
+    # discarded, and all six are sent.
+    mocker.patch("app.actions.handlers.settings.MAX_RECORDS_PER_PULL_WINDOW", 3)
+    cursor_ts = (datetime.now(tz=timezone.utc) - timedelta(days=2)).replace(microsecond=0)
+    _seed_gps_cursor(mock_state_store, integration, cursor_ts, 500)
+    late = [_gps_event(900 + i, _fmt(cursor_ts - timedelta(hours=60, minutes=i))) for i in range(5)]
+    newer = [_gps_event(950, _fmt(cursor_ts + timedelta(hours=1)))]
+    gen, calls = _movebank_records([*late, *newer])
+    mock_movebank_client.get_individual_events_by_time = gen
+    mock_send = mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    assert result["observations_sent"] == 6
+    assert sum(len(c.kwargs["observations"]) for c in mock_send.await_args_list) == 6
+    saved = IndividualState.parse_obj(mock_state_store[(str(integration.id), "pull_events_for_individual", "111")])
+    assert saved.window_seconds is None
+    assert len([c for c in calls if c["sensor_type_ids"] == [653]]) == 1  # no discard and retry

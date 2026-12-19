@@ -114,14 +114,21 @@ def _keep_pulled_event(event: dict, sensor_start: datetime, minimum_event_id: in
     `minimum_event_id` is new. An unparseable timestamp falls back to the id rule.
     Relies on Movebank giving a fix that arrives later a higher event id than
     every fix already present."""
-    try:
-        if _ensure_utc(parse_date(event.get("timestamp"))) > _ensure_utc(sensor_start):
-            return True
-    except Exception:
-        pass
+    if _is_newer_than_cursor(event, sensor_start):
+        return True
     try:
         return int(event.get("event_id")) >= minimum_event_id
     except (TypeError, ValueError):
+        return False
+
+
+def _is_newer_than_cursor(event: dict, sensor_start: datetime) -> bool:
+    """True when the event's timestamp is strictly after the sensor's timestamp
+    cursor (False when it does not parse). A kept event that is not newer is a
+    late arrival from the settling margin."""
+    try:
+        return _ensure_utc(parse_date(event.get("timestamp"))) > _ensure_utc(sensor_start)
+    except Exception:
         return False
 
 
@@ -700,9 +707,13 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
         # window still queries from the sensor cursors (keeping the accessory settling
         # re-read on every window, GPS on the first), as before.
         resume_from = individual_state.scan_from
-        # GPS re-reads its settling margin on the first query of a run only: later
-        # (often empty, small) windows query from the cursor, so a dormant dense tag
-        # does not re-download the margin on every window.
+        # GPS re-reads its settling margin with the first query of a run. A later
+        # window queries from the cursor first, so a dormant dense tag does not
+        # re-download the margin on every (often empty, small) window; only when
+        # that window returns GPS events, and is therefore about to move the
+        # event-id cursor, is the margin read again before anything is sent. A
+        # late fix that reached Movebank since the previous query would otherwise
+        # fall below the id cursor and never be picked up.
         gps_id = MovebankClient.MOVEBANK_SENSOR_TYPE_LABEL_TO_ID["gps"]
         gps_margin_read = False
         fetched_any = False  # a window this run returned events and was sent
@@ -739,6 +750,7 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
                 # to a single sensor_type_id, Movebank reliably echoes that same id
                 # back on every event it returns.
                 events = []
+                late_flags = []  # parallel to events: True for a late arrival from a settling margin
                 sensor_event_counts = {}  # per-sensor counts for logging + the fetched-any check
                 window_interrupted = False
                 window_reads_gps_margin = False
@@ -753,11 +765,13 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
                     sensor_start = sensor_type_timestamps[sensor_type_id]
                     if sensor_start > end_at:
                         continue  # this sensor is already past the window
-                    if sensor_type_id == gps_id and gps_margin_read:
+                    margin_start = _query_start_for_sensor(
+                        sensor_type_id, sensor_start, minimum_event_ids[sensor_type_id], events_per_hour)
+                    margin_deferred = sensor_type_id == gps_id and gps_margin_read
+                    if margin_deferred:
                         query_start = sensor_start
                     else:
-                        query_start = _query_start_for_sensor(
-                            sensor_type_id, sensor_start, minimum_event_ids[sensor_type_id], events_per_hour)
+                        query_start = margin_start
                         if sensor_type_id == gps_id:
                             # Counted as read only once this window is sent (below):
                             # a discarded window must leave it for the retry.
@@ -768,22 +782,41 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
                         # before its event-id cursor moves past them.
                         query_start = max(query_start, resume_from)
                     count = 0
+                    seen_event_ids = set()
+                    queries = [(query_start, end_at)]
                     try:
-                        async with movebank_slot(auth_config.username, ceiling=settings.MOVEBANK_PULL_MAX_CONNECTIONS):
-                            # The client's own event-id filter is off (0): _keep_pulled_event
-                            # applies it only at or before the timestamp cursor.
-                            async for event in mb.get_individual_events_by_time(
-                                study_id=action_config.study_id,
-                                individual_id=ind.id,
-                                timestamp_start=query_start,
-                                timestamp_end=end_at,
-                                sensor_type_ids=[sensor_type_id],
-                                minimum_event_id=0,
-                            ):
-                                if not _keep_pulled_event(event, sensor_start, minimum_event_ids[sensor_type_id]):
-                                    continue
-                                events.append(event)  # single combined list; no per-sensor copy
-                                count += 1
+                        while queries:
+                            range_start, range_end = queries.pop(0)
+                            async with movebank_slot(
+                                    auth_config.username, ceiling=settings.MOVEBANK_PULL_MAX_CONNECTIONS):
+                                # The client's own event-id filter is off (0): the id rule
+                                # applies only at or before the timestamp cursor.
+                                async for event in mb.get_individual_events_by_time(
+                                    study_id=action_config.study_id,
+                                    individual_id=ind.id,
+                                    timestamp_start=range_start,
+                                    timestamp_end=range_end,
+                                    sensor_type_ids=[sensor_type_id],
+                                    minimum_event_id=0,
+                                ):
+                                    if not _keep_pulled_event(event, sensor_start, minimum_event_ids[sensor_type_id]):
+                                        continue
+                                    event_id = event.get("event_id")
+                                    if event_id is not None and event_id in seen_event_ids:
+                                        continue  # the two ranges meet at the cursor
+                                    seen_event_ids.add(event_id)
+                                    events.append(event)  # single combined list; no per-sensor copy
+                                    # Late only where a margin was re-read: a sensor with
+                                    # no earlier records has none, and its first records
+                                    # sit exactly at the cursor.
+                                    late_flags.append(margin_start < sensor_start
+                                                      and not _is_newer_than_cursor(event, sensor_start))
+                                    count += 1
+                            if margin_deferred and count and margin_start < sensor_start:
+                                # This window will move the GPS event-id cursor: read the
+                                # settling margin now, against the id cursor as it still is.
+                                margin_deferred = False
+                                queries.append((margin_start, sensor_start))
                     except NoConnectionSlot:
                         # Budget exhausted (e.g. a backfill is saturating it). Prior
                         # windows already persisted their cursors, so skip cleanly and
@@ -827,32 +860,43 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
                     current_window_start = current_window_start + batch_window_size
                     continue
 
-                observations = [
-                    obs for event in events
-                    if (obs := build_observation(
-                        event=event, device_name=device_name, subject_type=action_config.subject_type
-                    )) is not None
-                ]
+                observations = []
+                forward_count = 0  # observations newer than their sensor's cursor
+                for event, is_late in zip(events, late_flags):
+                    obs = build_observation(
+                        event=event, device_name=device_name, subject_type=action_config.subject_type)
+                    if obs is not None:
+                        observations.append(obs)
+                        forward_count += not is_late
 
                 # Overflow guard (as in the backfill): a window too dense to send in
                 # one run is discarded, shrunk, and re-fetched; the cursor stays put.
-                if len(observations) > settings.MAX_RECORDS_PER_PULL_WINDOW and batch_window_size > min_window:
+                # Only records newer than the cursor count. Late arrivals from a
+                # settling margin are not this window's density: shrinking the
+                # window does not reduce them, and the smaller window would then be
+                # read as a denser tag and cut the margin short of those very records.
+                if forward_count > settings.MAX_RECORDS_PER_PULL_WINDOW and batch_window_size > min_window:
                     shrunk = (batch_window_size.total_seconds()
-                              * settings.MAX_RECORDS_PER_PULL_WINDOW / len(observations)
+                              * settings.MAX_RECORDS_PER_PULL_WINDOW / forward_count
                               * settings.BACKFILL_WINDOW_SHRINK_SAFETY)
                     batch_window_size = max(min_window, timedelta(seconds=shrunk))
                     individual_state.window_seconds = batch_window_size.total_seconds()
                     events_per_hour = max(events_per_hour, _events_per_hour_for_window(batch_window_size))
                     await save_cursor_state()
                     logger.info(
-                        f"Window for {log_reference} over cap ({len(observations)} > "
+                        f"Window for {log_reference} over cap ({forward_count} > "
                         f"{settings.MAX_RECORDS_PER_PULL_WINDOW}); shrunk to {batch_window_size.total_seconds():.0f}s, retrying"
                     )
                     continue
-                if len(observations) > settings.MAX_RECORDS_PER_PULL_WINDOW:
+                if forward_count > settings.MAX_RECORDS_PER_PULL_WINDOW:
                     logger.warning(
                         f"Window for {log_reference} at floor ({settings.MIN_BACKFILL_WINDOW_SECONDS}s) still over cap "
-                        f"({len(observations)} observations); sending anyway"
+                        f"({forward_count} observations); sending anyway"
+                    )
+                elif len(observations) > settings.MAX_RECORDS_PER_PULL_WINDOW:
+                    logger.info(
+                        f"Window for {log_reference} carries {len(observations) - forward_count} late records from "
+                        f"the settling margin ({len(observations)} observations in all); sending them together"
                     )
 
                 for batch in chunks(observations, settings.OBSERVATIONS_BATCH_SIZE):
