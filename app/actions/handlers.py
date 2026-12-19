@@ -39,6 +39,7 @@ from app.services.action_scheduler import crontab_schedule, trigger_action, trig
 from app.services.activity_logger import activity_logger, log_action_activity, LogLevel
 from app.services.errors import IntegrationRateLimitError
 from app.services.gundi import send_observations_to_gundi
+from app.services.utils import find_config_for_action
 from app.services.movebank_connections import movebank_slot, NoConnectionSlot, wait_for_movebank_slot
 from app.services.state import IntegrationStateManager
 
@@ -962,6 +963,10 @@ async def _run_reread(integration, action_config: PullEventsForIndividualConfig,
 
     window_start = _parse_utc(request.get("from"))
     if window_start is not None:
+        # Nothing exists before the bird's first record: a start years earlier
+        # would walk every empty window from there while live pulling waits.
+        window_start = _clamp_start_to_first_record(window_start, ind)
+    if window_start is not None:
         sensor_stop = {stid: stop for stid, stop in sensor_stop.items() if stop > window_start}
     if window_start is None or not sensor_stop:
         logger.warning(
@@ -1161,6 +1166,18 @@ async def action_reread_individuals(integration, action_config: RereadIndividual
     failure fails the action."""
     integration_id = str(integration.id)
     start = _reread_start(action_config.start)
+    # A re-read is carried out by this connection's own pull, which only ever
+    # pulls its configured study. A request for another study would be stored
+    # and reported as queued but never run.
+    pull_config = find_config_for_action(configurations=integration.configurations, action_id="pull_observations")
+    pulled_study = str((pull_config.data or {}).get("study_id") or "") if pull_config else ""
+    if not pulled_study:
+        raise ValueError(
+            "This connection has no Pull Observations configuration with a study, so a re-read would never run.")
+    if str(action_config.study_id) != pulled_study:
+        raise ValueError(
+            f"This connection pulls study {pulled_study}; a re-read for study {action_config.study_id} "
+            "would never run. Use the connection that pulls that study.")
 
     auth_config = client.get_auth_config(integration)
     mb_client = client.MovebankClient(

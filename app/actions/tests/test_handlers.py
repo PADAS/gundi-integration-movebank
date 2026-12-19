@@ -4353,8 +4353,14 @@ def _reread_config(individual_ids=("1",), start="2026-12-01"):
     return RereadIndividualsConfig(study_id="12345", individual_ids=list(individual_ids), start=start)
 
 
+def _pull_observations_configuration(study_id):
+    from types import SimpleNamespace
+    return SimpleNamespace(action=SimpleNamespace(value="pull_observations"), data={"study_id": study_id})
+
+
 @pytest.fixture
-def reread_listing(mock_movebank_client):
+def reread_listing(mock_movebank_client, integration):
+    integration.configurations = [_pull_observations_configuration("12345")]
     mock_movebank_client.get_individuals_by_study = AsyncMock(
         return_value=[{**INDIVIDUAL_ROW, "id": "1"}, {**INDIVIDUAL_ROW, "id": "2"}])
     return mock_movebank_client
@@ -5105,3 +5111,51 @@ async def test_reread_cuts_off_a_fetch_at_the_time_budget_and_halves_the_window(
         "from": "2026-12-01T00:00:00+00:00", "window_seconds": 216000.0}
     # Nothing was sent, so the bird keeps its waiting mark and can show as overdue.
     assert _recorded(mock_schedule) == ("reread_in_progress", False, None)
+
+
+@pytest.mark.asyncio
+async def test_reread_action_rejects_a_study_this_connection_does_not_pull(
+        integration, mock_auth_config, reread_listing, mock_state_store, mock_schedule
+):
+    from app.actions.handlers import action_reread_individuals
+    integration.configurations = [_pull_observations_configuration("99999")]
+
+    with pytest.raises(ValueError, match="pulls study 99999"):
+        await action_reread_individuals(integration=integration, action_config=_reread_config())
+
+    # Nothing was listed, stored or forced.
+    assert not reread_listing.get_individuals_by_study.called
+    assert _reread_key(integration, "1") not in mock_state_store
+    assert not mock_schedule.force_due.called
+
+
+@pytest.mark.asyncio
+async def test_reread_action_rejects_a_connection_with_no_pull_configuration(
+        integration, mock_auth_config, reread_listing, mock_state_store, mock_schedule
+):
+    from app.actions.handlers import action_reread_individuals
+    integration.configurations = []
+
+    with pytest.raises(ValueError, match="no Pull Observations configuration"):
+        await action_reread_individuals(integration=integration, action_config=_reread_config())
+
+
+@pytest.mark.asyncio
+async def test_reread_starts_no_earlier_than_the_birds_first_record(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    # Asked to start years before the bird's first record: the scan begins at the
+    # first record (less the backfill's margin), not in 2016.
+    _seed_reread(mock_state_store, integration, reread_from="2016-01-01T00:00:00+00:00")
+    gen, calls = _ranged_events_generator([_gps_event(300, "2026-12-03 10:00:00")])
+    mock_movebank_client.get_individual_events_by_time = gen
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+    config = _sub_action_config()
+    first_record = config.individual.timestamp_start
+
+    await action_pull_events_for_individual(integration=integration, action_config=config)
+
+    from app import settings
+    floor = first_record - timedelta(seconds=settings.BACKFILL_START_CLAMP_MARGIN_SECONDS)
+    assert calls[0]["timestamp_start"] == max(floor, datetime(2016, 1, 1, tzinfo=timezone.utc))
+    assert calls[0]["timestamp_start"] > datetime(2020, 1, 1, tzinfo=timezone.utc)

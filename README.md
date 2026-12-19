@@ -34,7 +34,10 @@ This is Gundi's integration for pulling data from Movebank Studies.
   neither the regular pull (which moves forward from its cursor) nor the
   backfill (which only fills history before the pull's first coverage) can
   reach. Config: `study_id`, `individual_ids` (1 to 50) and `start` (a past
-  date, UTC). For each listed individual it queues a re-read request from
+  date, UTC). `study_id` must be the study this connection's Pull Observations
+  action pulls, since that pull carries out the re-read; another study is
+  rejected. A `start` before an individual's first Movebank record is moved
+  up to that record. For each listed individual it queues a re-read request from
   `start` and forces the individual due; individual IDs not in the study come
   back as `unknown_individual_ids`, and an individual that already has a
   request from an earlier or equal date keeps it. Nothing is fetched by the
@@ -97,7 +100,10 @@ another service owns.
   the margin shrinks to the time this many events span at the tag's average rate.
 - `PULL_RECHECK_INTERVAL_SECONDS` (default 3600) — how long after a pull that
   found data a bird is checked again. Each consecutive empty pull doubles the
-  wait, up to `PULL_SAFETY_INTERVAL_SECONDS`.
+  wait, up to `PULL_SAFETY_INTERVAL_SECONDS`. A change in Movebank's event
+  count for a bird brings it back sooner, but never sooner than this interval
+  after a pull that found nothing (the count can change for sensor types this
+  integration does not read).
 - `PULL_SAFETY_INTERVAL_SECONDS` (default 21600) — longest wait between checks
   of one bird (default sequence 1 h, 2 h, 4 h, 6 h). Set equal to
   `PULL_RECHECK_INTERVAL_SECONDS` for a flat check.

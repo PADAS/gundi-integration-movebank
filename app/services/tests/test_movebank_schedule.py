@@ -386,3 +386,21 @@ async def test_reread_storage_and_a_strict_force_raise_on_redis_errors(mock_redi
         await swap_reread(INTEGRATION, "b1", expected=None, new="{}")
     with pytest.raises(redis_errors.RedisError):
         await force_due(INTEGRATION, ["b1"], raise_errors=True)
+
+
+def test_a_changed_count_does_not_cut_short_the_recheck_after_an_empty_pull(mocker):
+    # The count moved (say, for a sensor type this integration does not read) but
+    # the last pull, 10 minutes ago, found nothing: wait out the recheck interval.
+    mocker.patch.object(settings, "PULL_RECHECK_INTERVAL_SECONDS", 3600)
+    e = _entry(due_at=1000 + 4 * 3600, last_success_at=1000, events_seen=10,
+               last_outcome=NOTHING_NEW, empty_streak=2)
+    kw = dict(number_of_events=11, forced=False, schedule_enabled=True)
+    assert not is_due(e, now=1000 + 600, **kw)
+    assert not is_due(e, now=1000 + 3599, **kw)
+    # After one recheck interval the changed count does shorten the longer back-off.
+    assert is_due(e, now=1000 + 3600, **kw)
+
+
+def test_a_changed_count_is_due_at_once_after_a_pull_that_fetched():
+    e = _entry(due_at=5000, last_success_at=1000, events_seen=10, last_outcome=FETCHED)
+    assert is_due(e, now=1001, number_of_events=11, forced=False, schedule_enabled=True)

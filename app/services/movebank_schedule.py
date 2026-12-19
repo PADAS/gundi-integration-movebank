@@ -141,10 +141,20 @@ def _parse_entry(raw) -> Optional[BirdSchedule]:
 
 def is_due(entry: Optional[BirdSchedule], *, now: float, number_of_events: Optional[int],
            forced: bool, schedule_enabled: bool) -> bool:
+    """Due when there is no entry, the bird is forced, its time has come, or
+    Movebank's event count for it has changed since the last pull.
+
+    The count change does not cut short the first recheck interval after a pull
+    that found nothing. Movebank's count can move for data this integration
+    does not read (another sensor type); without this, such a bird would be
+    pulled on every tick and find nothing every time."""
     if entry is None or forced or now >= entry.due_at:
         return True
-    return bool(schedule_enabled and number_of_events is not None
-                and number_of_events != entry.events_seen)
+    if not (schedule_enabled and number_of_events is not None and number_of_events != entry.events_seen):
+        return False
+    if entry.last_outcome == NOTHING_NEW and entry.last_success_at is not None:
+        return now >= entry.last_success_at + settings.PULL_RECHECK_INTERVAL_SECONDS
+    return True
 
 
 def next_due(outcome: str, *, now: float, schedule_enabled: bool, empty_streak: int = 0,

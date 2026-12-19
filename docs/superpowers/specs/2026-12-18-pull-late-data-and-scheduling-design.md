@@ -213,6 +213,14 @@ The freshness rule in one line: a bird that had data is checked again within an
 hour; each empty check doubles the wait up to 6 hours; new data or a change in
 its Movebank event count brings it back at once.
 
+Revised after code review (2026-12-18): a count change does not bring a bird
+back sooner than `PULL_RECHECK_INTERVAL_SECONDS` after a pull that found
+nothing. The count may cover sensor types this integration does not read, and
+a bird whose count moves on every listing would otherwise be pulled every tick
+for no data. Also from that review: the re-read action rejects a study other
+than the one the connection pulls, and a re-read start is moved up to the
+bird's first Movebank record.
+
 **Must verify before building (V2):** Movebank's per-individual
 `number_of_events` moves promptly when events arrive. The code comments say
 `timestamp_end` lags; the count may too. Check from runner logs (the count is
