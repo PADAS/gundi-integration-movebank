@@ -1,3 +1,4 @@
+import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -5,6 +6,7 @@ import pytest
 from app.services import movebank_connections
 from app.services.movebank_connections import (
     NoConnectionSlot,
+    SlotWaitBudget,
     connection_key,
     movebank_slot,
     wait_for_movebank_slot,
@@ -115,3 +117,110 @@ async def test_slot_ceiling_never_exceeds_max_connections(mocker, mock_redis):
     async with movebank_slot("u", ceiling=20):
         pass
     assert mock_redis.eval.await_args.args[5] == 10  # ARGV[3]
+
+
+class _Clock:
+    """A monotonic clock the test moves by hand; the fake sleep advances it."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+    def sleeper(self, step):
+        async def _sleep(_seconds):
+            self.now += step
+        return AsyncMock(side_effect=_sleep)
+
+
+@pytest.fixture
+def clock(mocker):
+    clock = _Clock()
+    mocker.patch("app.services.movebank_connections.time.monotonic", clock)
+    return clock
+
+
+def test_budget_never_negative():
+    assert SlotWaitBudget(-5).remaining == 0
+    assert SlotWaitBudget(30).remaining == 30
+
+
+@pytest.mark.asyncio
+async def test_wait_with_budget_deducts_time_waited(mock_redis, mocker, clock):
+    mock_redis.eval = AsyncMock(side_effect=[0, 0, 1])
+    mocker.patch("app.services.movebank_connections.asyncio.sleep", clock.sleeper(10))
+    budget = SlotWaitBudget(30)
+    async with wait_for_movebank_slot("u", budget=budget):
+        pass
+    assert budget.remaining == pytest.approx(10)
+    assert mock_redis.zrem.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_wait_with_budget_does_not_charge_time_holding_the_slot(mock_redis, clock):
+    budget = SlotWaitBudget(30)
+    async with wait_for_movebank_slot("u", budget=budget):
+        clock.now += 40
+    assert budget.remaining == pytest.approx(30)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seconds", [0, -3])
+async def test_wait_with_spent_budget_tries_once_and_skips(mock_redis, mocker, clock, seconds):
+    mock_redis.eval = AsyncMock(return_value=0)
+    sleep = mocker.patch("app.services.movebank_connections.asyncio.sleep", clock.sleeper(1))
+    with pytest.raises(NoConnectionSlot):
+        async with wait_for_movebank_slot("u", budget=SlotWaitBudget(seconds)):
+            pass
+    assert mock_redis.eval.await_count == 1
+    assert sleep.await_count == 0
+    assert mock_redis.zrem.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_wait_with_budget_exhausts_it_on_failure(mock_redis, mocker, clock):
+    mock_redis.eval = AsyncMock(return_value=0)
+    mocker.patch("app.services.movebank_connections.asyncio.sleep", clock.sleeper(12))
+    budget = SlotWaitBudget(30)
+    with pytest.raises(NoConnectionSlot):
+        async with wait_for_movebank_slot("u", budget=budget):
+            pass
+    assert budget.remaining == 0
+
+
+@pytest.mark.asyncio
+async def test_wait_with_budget_never_sleeps_past_it(mock_redis, mocker, clock):
+    mock_redis.eval = AsyncMock(return_value=0)
+    sleep = mocker.patch("app.services.movebank_connections.asyncio.sleep", clock.sleeper(0.4))
+    with pytest.raises(NoConnectionSlot):
+        async with wait_for_movebank_slot("u", budget=SlotWaitBudget(0.5)):
+            pass
+    assert all(c.args[0] <= 0.5 for c in sleep.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_while_waiting_takes_no_slot(mock_redis, mocker, clock):
+    mock_redis.eval = AsyncMock(return_value=0)
+
+    async def _cancelled(_seconds):
+        clock.now += 7
+        raise asyncio.CancelledError()
+    mocker.patch("app.services.movebank_connections.asyncio.sleep", AsyncMock(side_effect=_cancelled))
+    budget = SlotWaitBudget(30)
+    with pytest.raises(asyncio.CancelledError):
+        async with wait_for_movebank_slot("u", budget=budget):
+            pass
+    assert mock_redis.zrem.await_count == 0
+    assert budget.remaining == pytest.approx(23)  # the wait is charged all the same
+
+
+@pytest.mark.asyncio
+async def test_wait_requires_exactly_one_of_wait_seconds_and_budget(mock_redis):
+    with pytest.raises(ValueError):
+        async with wait_for_movebank_slot("u"):
+            pass
+    with pytest.raises(ValueError):
+        async with wait_for_movebank_slot("u", wait_seconds=5, budget=SlotWaitBudget(5)):
+            pass
+    assert mock_redis.eval.await_count == 0

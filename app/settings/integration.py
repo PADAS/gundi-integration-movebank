@@ -10,6 +10,9 @@ MOVEBANK_MAX_CONNECTIONS = env.int("MOVEBANK_MAX_CONNECTIONS", 25)
 MOVEBANK_PULL_MAX_CONNECTIONS = min(env.int("MOVEBANK_PULL_MAX_CONNECTIONS", 20), MOVEBANK_MAX_CONNECTIONS)
 # How long a study-level listing waits for a free connection slot before giving up.
 STUDY_LISTING_SLOT_WAIT_SECONDS = env.int("STUDY_LISTING_SLOT_WAIT_SECONDS", 45)
+# How long one per-bird pull (or re-read) run may wait, in total across all its
+# queries, for a free connection slot before it skips. 0 skips at once.
+PULL_SLOT_WAIT_SECONDS = env.int("PULL_SLOT_WAIT_SECONDS", 30)
 # How long a study's attribute list is cached in Redis. This list is study
 # configuration (which fields the study advertises for a sensor type), so it
 # changes only when a study owner reconfigures. Caching it shared-per-study

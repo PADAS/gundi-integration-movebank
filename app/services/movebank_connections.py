@@ -92,24 +92,57 @@ async def movebank_slot(username: str, *, ttl_seconds: int = 600, ceiling: Optio
         await _release(client, key, token)
 
 
+class SlotWaitBudget:
+    """How long one run may still wait for connection slots, in total. Several
+    acquisitions share one budget: each wait is taken off it, whether or not a
+    slot was acquired. Time spent holding a slot is not."""
+
+    def __init__(self, seconds: float):
+        self._remaining = max(0.0, float(seconds))
+
+    @property
+    def remaining(self) -> float:
+        return self._remaining
+
+    def spend(self, seconds: float) -> None:
+        self._remaining = max(0.0, self._remaining - max(0.0, seconds))
+
+
 @asynccontextmanager
 async def wait_for_movebank_slot(
-    username: str, *, wait_seconds: float, ttl_seconds: int = 600, ceiling: Optional[int] = None
+    username: str, *, wait_seconds: Optional[float] = None, budget: Optional[SlotWaitBudget] = None,
+    ttl_seconds: int = 600, ceiling: Optional[int] = None
 ):
-    """Like movebank_slot, but retries with a random 1-3 s pause until
-    `wait_seconds` has elapsed, then raises NoConnectionSlot."""
+    """Like movebank_slot, but retries with a random 1-3 s pause until the
+    allowed wait has elapsed, then raises NoConnectionSlot.
+
+    Give exactly one of `wait_seconds` (this acquisition's own allowance) and
+    `budget` (an allowance shared with the caller's other acquisitions: the
+    wait lasts at most what is left of it, and is taken off it). A spent
+    budget, or a wait of zero, means one attempt and no pause."""
+    if (wait_seconds is None) == (budget is None):
+        raise ValueError("wait_for_movebank_slot takes exactly one of wait_seconds and budget.")
     # A caller's own ceiling never exceeds the shared budget.
     ceiling = settings.MOVEBANK_MAX_CONNECTIONS if ceiling is None else min(ceiling, settings.MOVEBANK_MAX_CONNECTIONS)
     client = _client()
     key = connection_key(username)
     token = str(uuid.uuid4())
-    deadline = time.monotonic() + wait_seconds
-    while not await _try_acquire(client, key, token, ttl_seconds, ceiling):
-        if time.monotonic() >= deadline:
-            raise NoConnectionSlot(
-                f"No Movebank connection slot available after waiting {wait_seconds}s (limit {ceiling})."
-            )
-        await asyncio.sleep(random.uniform(1, 3))
+    allowed = budget.remaining if budget is not None else wait_seconds
+    started = time.monotonic()
+    deadline = started + allowed
+    try:
+        while not await _try_acquire(client, key, token, ttl_seconds, ceiling):
+            now = time.monotonic()
+            if now >= deadline:
+                raise NoConnectionSlot(
+                    f"No Movebank connection slot available after waiting {allowed:g}s (limit {ceiling})."
+                )
+            # Never pause past the allowance: a budget must not be overrun.
+            await asyncio.sleep(min(random.uniform(1, 3), deadline - now))
+    finally:
+        if budget is not None:
+            # Charged on every way out of the wait, a cancelled one included.
+            budget.spend(time.monotonic() - started)
     try:
         yield
     finally:
