@@ -48,8 +48,18 @@ def _client() -> redis.Redis:
     return _shared_client
 
 
-# How long a cancelled caller waits for a Redis command it has already sent.
+# How long a cancelled caller waits for a Redis command it has already sent,
+# and how long any caller waits for a clean-up command.
 CANCEL_GRACE_SECONDS = 5.0
+
+
+async def within_grace(awaitable):
+    """Await `awaitable` for at most CANCEL_GRACE_SECONDS, then cancel it and
+    raise asyncio.TimeoutError. For clean-up commands (giving back a slot,
+    removing a marker): the Redis client has no timeout of its own, and a
+    Redis that stopped answering must not hold a finished or cancelled run
+    open. What was not cleaned up expires on its own."""
+    return await asyncio.wait_for(awaitable, timeout=CANCEL_GRACE_SECONDS)
 
 
 async def finish_before_cancel(awaitable):
@@ -83,9 +93,9 @@ async def _release(client, key: str, token: str) -> None:
     # time-bounded and purged on the next acquire, so a missed release
     # self-heals via TTL.
     try:
-        await client.zrem(key, token)
+        await within_grace(client.zrem(key, token))
     except Exception as exc:
-        logger.warning(f"Failed to release Movebank connection slot (will expire via TTL): {exc}")
+        logger.warning(f"Failed to release Movebank connection slot (will expire via TTL): {exc!r}")
 
 
 async def _try_acquire(client, key: str, token: str, ttl_seconds: int, ceiling: int) -> bool:

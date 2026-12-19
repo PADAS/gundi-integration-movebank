@@ -27,13 +27,15 @@ def mock_connection_slot(mocker):
 
 
 @pytest.fixture(autouse=True)
-def plain_marker_claim(mocker):
-    """Await the pull marker's claim directly. The real finish_before_cancel
-    runs it as a task, which makes the event loop read time.monotonic; many
-    handler tests replace that clock with a fixed list of readings. The test
-    of a cancelled claim puts the real one back."""
+def plain_marker_calls(mocker):
+    """Await the pull marker's claim and removal directly. The real
+    finish_before_cancel and within_grace run them as tasks, which makes the
+    event loop read time.monotonic; many handler tests replace that clock with
+    a fixed list of readings. The tests of a cancelled claim and of a removal
+    that hangs put the real ones back."""
     async def _plain(awaitable):
         return await awaitable
+    mocker.patch("app.actions.handlers.within_grace", side_effect=_plain)
     return mocker.patch("app.actions.handlers.finish_before_cancel", side_effect=_plain)
 
 

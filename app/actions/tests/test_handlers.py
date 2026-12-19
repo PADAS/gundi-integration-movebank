@@ -6240,6 +6240,27 @@ async def test_error_removing_the_marker_does_not_fail_the_pull(
 
 
 @pytest.mark.asyncio
+async def test_marker_removal_gives_up_on_a_redis_that_does_not_answer(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    from app.services import movebank_connections
+    mocker.patch("app.actions.handlers.within_grace", movebank_connections.within_grace)
+    mocker.patch("app.services.movebank_connections.CANCEL_GRACE_SECONDS", 0.05)
+
+    async def _hung(*a, **k):
+        await asyncio.sleep(3600)
+    mock_schedule.release_pull.side_effect = _hung
+    mock_movebank_client.get_individual_events_by_time = make_events_generator(
+        [_gps_event(100, "2026-01-01 10:00:00.000")])
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    result = await asyncio.wait_for(
+        action_pull_events_for_individual(integration=integration, action_config=_sub_action_config()), timeout=2)
+
+    assert result["observations_sent"] == 1
+
+
+@pytest.mark.asyncio
 async def test_already_running_keeps_a_queued_reread(
         mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
 ):

@@ -317,3 +317,37 @@ async def test_finish_before_cancel_passes_results_and_errors_through():
     assert await movebank_connections.finish_before_cancel(_value()) == 7
     with pytest.raises(ConnectionError):
         await movebank_connections.finish_before_cancel(_boom())
+
+
+@pytest.mark.asyncio
+async def test_release_gives_up_on_a_redis_that_does_not_answer(mock_redis, mocker):
+    # A stalled Redis must not hold a finished or cancelled pull open.
+    mocker.patch("app.services.movebank_connections.CANCEL_GRACE_SECONDS", 0.05)
+
+    async def _hung(*_args):
+        await asyncio.sleep(3600)
+    mock_redis.zrem = AsyncMock(side_effect=_hung)
+
+    async def _use_slot():
+        async with movebank_slot("u"):
+            return "done"
+    assert await asyncio.wait_for(_use_slot(), timeout=2) == "done"
+
+
+@pytest.mark.asyncio
+async def test_within_grace_passes_results_and_errors_through_and_times_out(mocker):
+    mocker.patch("app.services.movebank_connections.CANCEL_GRACE_SECONDS", 0.05)
+
+    async def _value():
+        return 7
+
+    async def _boom():
+        raise ConnectionError("down")
+
+    async def _hung():
+        await asyncio.sleep(3600)
+    assert await movebank_connections.within_grace(_value()) == 7
+    with pytest.raises(ConnectionError):
+        await movebank_connections.within_grace(_boom())
+    with pytest.raises(asyncio.TimeoutError):
+        await movebank_connections.within_grace(_hung())

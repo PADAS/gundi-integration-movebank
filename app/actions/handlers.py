@@ -41,7 +41,7 @@ from app.services.errors import IntegrationRateLimitError
 from app.services.gundi import send_observations_to_gundi
 from app.services.utils import find_config_for_action
 from app.services.movebank_connections import (
-    finish_before_cancel, movebank_slot, NoConnectionSlot, SlotWaitBudget, wait_for_movebank_slot)
+    finish_before_cancel, movebank_slot, NoConnectionSlot, SlotWaitBudget, wait_for_movebank_slot, within_grace)
 from app.services.state import IntegrationStateManager
 
 
@@ -665,7 +665,7 @@ async def _clear_pull_in_flight(integration_id: str, individual_id: str, token: 
     that cannot be removed expires on its own, and must not turn a finished
     pull into a failure."""
     try:
-        await movebank_schedule.release_pull(integration_id, individual_id, token=token)
+        await within_grace(movebank_schedule.release_pull(integration_id, individual_id, token=token))
     except Exception as exc:
         logger.warning(
             f"Could not remove the pull-in-flight marker for {log_reference} "
