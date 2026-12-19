@@ -48,12 +48,6 @@ def _client() -> redis.Redis:
     return _shared_client
 
 
-async def _try_acquire(client, key: str, token: str, ttl_seconds: int, ceiling: int) -> bool:
-    now = time.time()
-    acquired = await client.eval(_ACQUIRE_LUA, 1, key, now, now + ttl_seconds, ceiling, token)
-    return bool(acquired)
-
-
 async def _release(client, key: str, token: str) -> None:
     # Best-effort release: a failed zrem must not turn an otherwise-successful
     # Movebank call into an action failure (spurious retry). The slot is
@@ -63,6 +57,20 @@ async def _release(client, key: str, token: str) -> None:
         await client.zrem(key, token)
     except Exception as exc:
         logger.warning(f"Failed to release Movebank connection slot (will expire via TTL): {exc}")
+
+
+async def _try_acquire(client, key: str, token: str, ttl_seconds: int, ceiling: int) -> bool:
+    now = time.time()
+    try:
+        acquired = await client.eval(_ACQUIRE_LUA, 1, key, now, now + ttl_seconds, ceiling, token)
+    except BaseException:
+        # A cancellation or a lost reply can arrive after Redis has added the
+        # slot. The caller will never know it holds one, so give it back now
+        # instead of leaving it taken until it expires. Removing a slot that
+        # was never added does nothing.
+        await _release(client, key, token)
+        raise
+    return bool(acquired)
 
 
 @asynccontextmanager

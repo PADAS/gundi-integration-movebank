@@ -85,8 +85,10 @@ be running when the next cycle's trigger or a Pub/Sub redelivery arrives.
   its own.
 - Remove the marker when the pull ends, on every exit including an error or a
   cancelled task.
-- The marker expires after 660 seconds (the Cloud Run request limit of 600 plus
-  a margin), so a crashed instance cannot block a bird for longer than that.
+- The marker expires 120 seconds after the action time limit
+  (`MAX_ACTION_EXECUTION_TIME`, 540 by default, so 660 seconds), so it outlives
+  any run that set it and a crashed instance cannot block a bird for longer
+  than that.
 - If Redis fails when setting the marker, the pull goes ahead. The guard must
   never be the reason a bird is not pulled.
 

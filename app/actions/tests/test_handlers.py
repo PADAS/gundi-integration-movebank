@@ -6042,6 +6042,23 @@ async def test_marker_set_with_ttl_and_removed_after_a_pull(
 
 
 @pytest.mark.asyncio
+async def test_marker_outlives_a_raised_action_time_limit(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    # The marker must outlast the longest run, or a long run would remove the
+    # marker of a later one.
+    from app.actions import handlers
+    mocker.patch("app.actions.handlers.settings.MAX_ACTION_EXECUTION_TIME", 900)
+    mock_movebank_client.get_individual_events_by_time = make_events_generator([])
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    handlers.state_manager.set_if_absent.assert_awaited_once_with(
+        str(integration.id), "pull_in_flight", ttl_seconds=1020, source_id="111")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failure, raised", [
     ("no_slot", None), ("error", RuntimeError), ("cancelled", asyncio.CancelledError)])
 async def test_marker_removed_after_no_slot_skip_error_and_cancellation(

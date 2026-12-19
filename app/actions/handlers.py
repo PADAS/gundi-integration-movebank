@@ -614,10 +614,16 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
 
 
 PULL_IN_FLIGHT_ACTION_ID = "pull_in_flight"
-# Longer than the runner's request limit (600 s), so the marker outlives any
-# run that set it, yet a run that died without removing it blocks the bird for
-# no more than this.
-PULL_IN_FLIGHT_TTL_SECONDS = 660
+# How much longer than the action time limit the marker lives.
+PULL_IN_FLIGHT_TTL_MARGIN_SECONDS = 120
+
+
+def _pull_in_flight_ttl_seconds() -> int:
+    """The marker's lifetime: the action time limit plus a margin (660 s by
+    default). It follows the limit so the marker outlives any run that set it;
+    a run that outlived its marker would remove the marker of a later run. A
+    run that died without removing it blocks the bird for no more than this."""
+    return settings.MAX_ACTION_EXECUTION_TIME + PULL_IN_FLIGHT_TTL_MARGIN_SECONDS
 
 
 async def _mark_pull_in_flight(integration_id: str, individual_id: str, log_reference: str) -> Optional[bool]:
@@ -627,7 +633,7 @@ async def _mark_pull_in_flight(integration_id: str, individual_id: str, log_refe
     try:
         return await state_manager.set_if_absent(
             integration_id, PULL_IN_FLIGHT_ACTION_ID,
-            ttl_seconds=PULL_IN_FLIGHT_TTL_SECONDS, source_id=individual_id)
+            ttl_seconds=_pull_in_flight_ttl_seconds(), source_id=individual_id)
     except Exception as exc:
         logger.warning(f"Could not set the pull-in-flight marker for {log_reference}; pulling without it: {exc!r}")
         return None
@@ -641,7 +647,7 @@ async def _clear_pull_in_flight(integration_id: str, individual_id: str, log_ref
     except Exception as exc:
         logger.warning(
             f"Could not remove the pull-in-flight marker for {log_reference} "
-            f"(it expires after {PULL_IN_FLIGHT_TTL_SECONDS} s): {exc!r}")
+            f"(it expires after {_pull_in_flight_ttl_seconds()} s): {exc!r}")
 
 
 async def _pull_due_individual(integration, action_config: PullEventsForIndividualConfig, *, entry, forced):

@@ -224,3 +224,48 @@ async def test_wait_requires_exactly_one_of_wait_seconds_and_budget(mock_redis):
         async with wait_for_movebank_slot("u", wait_seconds=5, budget=SlotWaitBudget(5)):
             pass
     assert mock_redis.eval.await_count == 0
+
+
+# A cancellation or a lost reply can arrive after Redis has already added the
+# slot. The caller never learns it holds one, so the slot must be given back.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [asyncio.CancelledError(), ConnectionError("reply lost")])
+async def test_wait_releases_a_slot_it_may_hold_when_acquiring_is_interrupted(mock_redis, error):
+    mock_redis.eval = AsyncMock(side_effect=error)
+    with pytest.raises(type(error)):
+        async with wait_for_movebank_slot("u", budget=SlotWaitBudget(30)):
+            pass
+    token = mock_redis.eval.await_args.args[-1]
+    mock_redis.zrem.assert_awaited_once_with(connection_key("u"), token)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [asyncio.CancelledError(), ConnectionError("reply lost")])
+async def test_slot_releases_a_slot_it_may_hold_when_acquiring_is_interrupted(mock_redis, error):
+    mock_redis.eval = AsyncMock(side_effect=error)
+    with pytest.raises(type(error)):
+        async with movebank_slot("u"):
+            pass
+    token = mock_redis.eval.await_args.args[-1]
+    mock_redis.zrem.assert_awaited_once_with(connection_key("u"), token)
+
+
+@pytest.mark.asyncio
+async def test_wait_releases_when_cancelled_during_a_real_acquire(mock_redis):
+    # A real task cancelled while the acquire call is in flight.
+    entered = asyncio.Event()
+
+    async def _slow_eval(*_args):
+        entered.set()
+        await asyncio.sleep(3600)
+    mock_redis.eval = AsyncMock(side_effect=_slow_eval)
+
+    async def _use_slot():
+        async with wait_for_movebank_slot("u", budget=SlotWaitBudget(30)):
+            pass
+    task = asyncio.ensure_future(_use_slot())
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert mock_redis.zrem.await_count == 1
