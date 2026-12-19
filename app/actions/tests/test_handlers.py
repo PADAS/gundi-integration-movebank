@@ -4679,7 +4679,10 @@ async def test_reread_without_a_cursor_reads_up_to_now(
     assert result == {"reread": "done", "observations_sent": 0}
     assert len(calls) == 1
     assert calls[0]["timestamp_end"] >= before
-    assert (str(integration.id), "pull_events_for_individual", "111") not in mock_state_store
+    # The pull that follows carries on from where the re-read stopped, not from
+    # its lookback before now.
+    state = IndividualState.parse_obj(mock_state_store[(str(integration.id), "pull_events_for_individual", "111")])
+    assert state.get_sensor_state(653).latest_timestamp == calls[0]["timestamp_end"]
 
 
 # ------------------------------------------------- final-review fixes (A1-A4, B3, C1, C2, C4)
@@ -5717,3 +5720,63 @@ async def test_a_sent_window_sizes_the_margin_for_the_rest_of_the_run(
     assert len(window_two_reads) == 2  # from the cursor, then again from the margin
     reread_start = min(c["timestamp_start"] for c in window_two_reads)
     assert new_cursor - timedelta(hours=72) < reread_start < new_cursor
+
+
+@pytest.mark.asyncio
+async def test_the_margin_rate_counts_gps_records_only(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store
+):
+    # One GPS fix and fifty accessory records in the same window: the rate that
+    # sizes the GPS settling margin is measured from the one fix.
+    import app.actions.handlers as handlers
+    accessory = 7842954
+    cursor_ts = (datetime.now(tz=timezone.utc) - timedelta(days=2)).replace(microsecond=0)
+    state = IndividualState(individual_id="111", study_id="12345")
+    state.update_sensor_state(653, cursor_ts, 100)
+    state.update_sensor_state(accessory, cursor_ts, 100)
+    mock_state_store[(str(integration.id), "pull_events_for_individual", "111")] = state.dict()
+    records = [_gps_event(101, _fmt(cursor_ts + timedelta(hours=1)))]
+    records += [{**_gps_event(200 + i, _fmt(cursor_ts + timedelta(hours=1, minutes=i))),
+                 "sensor_type_id": str(accessory)} for i in range(50)]
+
+    async def _gen(**kwargs):
+        for e in records:
+            ts = datetime.strptime(e["timestamp"], "%Y-%m-%d %H:%M:%S.000").replace(tzinfo=timezone.utc)
+            if (e["sensor_type_id"] == str(kwargs["sensor_type_ids"][0])
+                    and kwargs["timestamp_start"] <= ts <= kwargs["timestamp_end"]):
+                yield e
+    mock_movebank_client.get_individual_events_by_time = _gen
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+    rate = mocker.spy(handlers, "_observed_events_per_hour")
+
+    result = await action_pull_events_for_individual(
+        integration=integration,
+        action_config=_sub_action_config(individual_overrides={"sensor_type_ids": "gps,accessory-measurements"}))
+
+    assert result["observations_sent"] == 51
+    assert [call.args[0] for call in rate.call_args_list] == [1]
+
+
+@pytest.mark.asyncio
+async def test_a_resumed_scan_does_not_measure_the_margin_rate(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store
+):
+    # The run resumes ten minutes before now, but the GPS margin query starts
+    # behind the cursor, so a backlog uploaded into the skipped stretch comes
+    # back in the first, short window. That is not that window's density.
+    key = (str(integration.id), "pull_events_for_individual", "111")
+    now = datetime.now(tz=timezone.utc).replace(microsecond=0)
+    cursor_ts = now - timedelta(days=3)
+    state = IndividualState(individual_id="111", study_id="12345")
+    state.update_sensor_state(653, cursor_ts, 100)
+    state.scan_from = now - timedelta(minutes=10)
+    mock_state_store[key] = state.dict()
+    records = [_gps_event(101 + i, _fmt(cursor_ts + timedelta(hours=1 + i))) for i in range(20)]
+    gen, calls = _movebank_records(records)
+    mock_movebank_client.get_individual_events_by_time = gen
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    assert result["observations_sent"] == 20
+    assert IndividualState.parse_obj(mock_state_store[key]).dense_events_per_hour is None

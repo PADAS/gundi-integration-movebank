@@ -278,9 +278,15 @@ Second code review (2026-12-18):
   carries on and leaves the request and forced flag for the next run.
 - Un-forcing a bird that has no request is the same atomic swap as every other
   request write, so a request queued at that moment keeps its flag.
-- The GPS settling margin is sized from the faster of the tag's lifetime rate
-  and the rate its reduced pull window stands for, so a tag that now reports
-  much faster than its lifetime average does not re-read a huge margin.
+- The GPS settling margin is sized from the GPS rate measured from the tag's
+  pull windows (GPS records only, not on a resumed scan's windows). The
+  lifetime rate counts every sensor type, so it is used only until a GPS rate
+  has been measured.
+- A changed event count does not bring a bird back before the recheck interval
+  once two pulls in a row have found nothing. One empty pull is not enough: a
+  pull that fetched data stores the count listed before it ran.
+- A re-read that finishes for a sensor with no cursor sets that sensor's pull
+  cursor to where the re-read stopped.
 
 **Must verify before building (V2):** Movebank's per-individual
 `number_of_events` moves promptly when events arrive. The code comments say
@@ -400,5 +406,7 @@ ER with the client's Movebank export (198 fixes, 1–17 Dec).
 - Movebank's real limit is unknown. If 429s stay common after part 2, the next
   levers are one request per bird instead of two, and a lower
   `MOVEBANK_PULL_MAX_CONNECTIONS`.
-- A manual run of "Read Movebank Data" with a larger lookback only affects
-  birds with no saved state, as today; the schedule does not change that.
+- A manual run of "Read Movebank Data" obeys the per-bird schedule: the
+  handler cannot tell it from a scheduled run, so a bird that is not due is
+  skipped. A larger lookback therefore only reaches birds that are due and
+  have no saved state. Older data is loaded with the backfill or re-read action.

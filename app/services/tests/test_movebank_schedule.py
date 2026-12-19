@@ -412,3 +412,17 @@ def test_a_changed_count_does_not_cut_short_the_recheck_after_an_empty_pull(mock
 def test_a_changed_count_is_due_at_once_after_a_pull_that_fetched():
     e = _entry(due_at=5000, last_success_at=1000, events_seen=10, last_outcome=FETCHED)
     assert is_due(e, now=1001, number_of_events=11, forced=False, schedule_enabled=True)
+
+
+def test_one_empty_pull_after_a_fetch_does_not_hold_back_a_changed_count(mocker):
+    # A pull that fetched data stores the count listed before it ran, so the next
+    # listing can show a change for records already fetched. The empty pull that
+    # follows must not make an active bird wait out the recheck interval.
+    mocker.patch.object(settings, "PULL_RECHECK_INTERVAL_SECONDS", 3600)
+    kw = dict(number_of_events=11, forced=False, schedule_enabled=True)
+    first_empty = _entry(due_at=1000 + 3600, last_success_at=1000, events_seen=10,
+                         last_outcome=NOTHING_NEW, empty_streak=1)
+    assert is_due(first_empty, now=1600, **kw)
+    second_empty = _entry(due_at=1000 + 7200, last_success_at=1000, events_seen=10,
+                          last_outcome=NOTHING_NEW, empty_streak=2)
+    assert not is_due(second_empty, now=1600, **kw)

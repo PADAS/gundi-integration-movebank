@@ -706,11 +706,12 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
             # A previous run found the density-based window too dense to send; keep
             # the smaller size it settled on.
             batch_window_size = min(batch_window_size, timedelta(seconds=individual_state.window_seconds))
-        # The lifetime average hides a tag that reports much faster now than it
-        # used to. The GPS settling margin is sized from the faster of that average
-        # and the rate recently measured from the windows read. A window reduced
-        # only because a fetch was slow does not count.
-        events_per_hour = max(events_per_hour, _recent_events_per_hour(individual_state, now))
+        # The GPS settling margin is sized from the GPS rate recently measured
+        # from the windows read. The lifetime average counts every sensor type
+        # (a tag with dense accessory data and hourly fixes would get a margin
+        # of minutes), so it only stands in until a GPS rate has been measured.
+        # A window reduced only because a fetch was slow does not count.
+        events_per_hour = _recent_events_per_hour(individual_state, now) or events_per_hour
         min_window = timedelta(seconds=settings.MIN_BACKFILL_WINDOW_SECONDS)
 
         logger.info(
@@ -805,6 +806,7 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
                 sensor_event_counts = {}  # per-sensor counts for logging + the fetched-any check
                 window_interrupted = False
                 window_reads_gps_margin = False
+                gps_range = (0, 0)  # where the GPS records sit in `events`
                 window_started_at = now = None
                 for sensor_type_id in sensor_type_ids:
                     now = time.monotonic()
@@ -896,6 +898,8 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
                             {"skipped": "rate_limited", "observations_sent": total_observations_sent},
                             movebank_schedule.RATE_LIMITED, clear_waiting=False)
                     sensor_event_counts[sensor_type_id] = count
+                    if sensor_type_id == gps_id:
+                        gps_range = (first_index, first_index + count)
 
                 if window_interrupted:
                     # Out of time mid-window: nothing from it was sent, so drop the
@@ -924,6 +928,8 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
                     if obs is not None:
                         observations.append(obs)
                         forward_count += not is_late
+                # The margin is a GPS margin: its rate counts GPS records only.
+                gps_forward_count = sum(1 for is_late in late_flags[gps_range[0]:gps_range[1]] if not is_late)
 
                 # Overflow guard (as in the backfill): a window too dense to send in
                 # one run is discarded, shrunk, and re-fetched; the cursor stays put.
@@ -951,11 +957,12 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
                     continue
                 if forward_count > settings.MAX_RECORDS_PER_PULL_WINDOW and batch_window_size > min_window:
                     await send_late_fixes(events, late_flags)
-                    _note_observed_rate(
-                        individual_state,
-                        _observed_events_per_hour(forward_count, end_at - current_window_start),
-                        datetime.now(tz=timezone.utc))
-                    events_per_hour = max(events_per_hour, individual_state.dense_events_per_hour)
+                    if gps_forward_count:
+                        _note_observed_rate(
+                            individual_state,
+                            _observed_events_per_hour(gps_forward_count, end_at - current_window_start),
+                            datetime.now(tz=timezone.utc))
+                        events_per_hour = individual_state.dense_events_per_hour or events_per_hour
                     shrunk = (batch_window_size.total_seconds()
                               * settings.MAX_RECORDS_PER_PULL_WINDOW / forward_count
                               * settings.BACKFILL_WINDOW_SHRINK_SAFETY)
@@ -985,14 +992,17 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
                 _advance_watermarks(individual_state, events, sensor_type_ids, sensor_type_timestamps, minimum_event_ids)
                 if window_reads_gps_margin:
                     gps_margin_read = True
-                if forward_count:
+                if gps_forward_count and not resume_from:
                     # Saved with the cursors below (events were processed). The rest of
-                    # this run sizes its margin from it too.
+                    # this run sizes its margin from it too. Not on a resumed scan: a
+                    # sensor that re-reads its margin queries from behind its cursor
+                    # there, so these records can span the whole skipped stretch and
+                    # would read as a far denser tag than one window's worth.
                     _note_observed_rate(
                         individual_state,
-                        _observed_events_per_hour(forward_count, end_at - current_window_start),
+                        _observed_events_per_hour(gps_forward_count, end_at - current_window_start),
                         datetime.now(tz=timezone.utc))
-                    events_per_hour = max(events_per_hour, individual_state.dense_events_per_hour or 0.0)
+                    events_per_hour = individual_state.dense_events_per_hour or events_per_hour
 
                 logger.info(
                     f"Processed Movebank data for {log_reference}: {len(observations)} observations, "
@@ -1114,7 +1124,9 @@ async def _run_reread(integration, action_config: PullEventsForIndividualConfig,
     next run picks it up. A sensor fetch is cut off at the time budget, and a
     window whose fetch alone used up the budget is halved for the next run.
 
-    Never writes IndividualState, so the pull cursors do not move. Every exit
+    The pull cursors do not move. The one write to IndividualState is at the
+    end, for a sensor that had no cursor: its cursor is set to where the re-read
+    stopped, so the pull that follows carries on from there. Every exit
     records its outcome through `finish`; an unexpected error propagates to the
     caller, which records ERROR. Returns None when there is nothing to re-read
     (the request is dropped and the caller continues with the normal pull)."""
@@ -1339,6 +1351,17 @@ async def _run_reread(integration, action_config: PullEventsForIndividualConfig,
                             movebank_schedule.REREAD, clear_waiting=windows_sent > 0)
     if window_start >= stop_at:
         logger.info(f"Re-read finished for {log_reference}: {observations_sent} observations sent.")
+        if fixed_stops:
+            # A sensor with no cursor was re-read up to a fixed moment, possibly
+            # days ago. Left without a cursor, the pull would start from its
+            # lookback before now and skip everything in between.
+            state = cursor_state or IndividualState(
+                individual_id=ind.id, study_id=action_config.study_id, local_identifier=ind.local_identifier)
+            for stid, stop in fixed_stops.items():
+                if state.get_sensor_state(int(stid)).latest_timestamp is None:
+                    state.update_sensor_state(int(stid), datetime.fromisoformat(stop), 0)
+            await state_manager.set_state(
+                integration_id, CURSOR_STATE_ACTION_ID, json.loads(state.json()), source_id=ind.id)
         # Recorded as due now, not as a successful pull: the regular pull has not
         # run since the re-read began, so it must not wait out a recheck interval.
         return await finish({"reread": "done", "observations_sent": observations_sent},

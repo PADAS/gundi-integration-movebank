@@ -7,7 +7,10 @@ This is Gundi's integration for pulling data from Movebank Studies.
 - **pull_observations** (scheduled, every 10 min) — lists the configured study's
   individuals and triggers one `pull_events_for_individual` sub-action per individual.
   `maximum_lookback_hours` (default 24) controls how far back a new individual's
-  first fetch reaches — override it on a manual run to backfill history.
+  first fetch reaches. A manual run obeys the per-bird schedule like a scheduled
+  one: a bird that is not due is skipped (counted under `not_due`), so a larger
+  lookback on a manual run only reaches birds that are due and have no saved
+  state. To load older data use the backfill or re-read action.
 - **pull_events_for_individual** (internal) — fetches events for one individual with
   a separate cursor per sensor type (GPS, accessory-measurements), batches requests in
   adaptive time windows, transforms events into observations, and sends them to Gundi.
@@ -106,14 +109,15 @@ another service owns.
   the pull window, and are sent even when the window itself is discarded for
   being too dense.
 - `SETTLING_MAX_EVENTS` (default 5000) — caps the GPS re-read for dense tags:
-  the margin shrinks to the time this many events span at the tag's rate (the
-  faster of its lifetime average and the highest rate measured from its pull
-  windows within the last `GPS_SETTLING_HOURS`).
+  the margin shrinks to the time this many events span at the tag's rate: the
+  highest GPS rate measured from its pull windows within the last
+  `GPS_SETTLING_HOURS`, or, until one has been measured, its lifetime average
+  over all sensor types.
 - `PULL_RECHECK_INTERVAL_SECONDS` (default 3600) — how long after a pull that
   found data a bird is checked again. Each consecutive empty pull doubles the
   wait, up to `PULL_SAFETY_INTERVAL_SECONDS`. A change in Movebank's event
   count for a bird brings it back sooner, but never sooner than this interval
-  after a pull that found nothing (the count can change for sensor types this
+  once two pulls in a row have found nothing (the count can change for sensor types this
   integration does not read).
 - `PULL_SAFETY_INTERVAL_SECONDS` (default 21600) — longest wait between checks
   of one bird (default sequence 1 h, 2 h, 4 h, 6 h). Set equal to

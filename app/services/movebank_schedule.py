@@ -149,15 +149,18 @@ def is_due(entry: Optional[BirdSchedule], *, now: float, number_of_events: Optio
     """Due when there is no entry, the bird is forced, its time has come, or
     Movebank's event count for it has changed since the last pull.
 
-    The count change does not cut short the first recheck interval after a pull
-    that found nothing. Movebank's count can move for data this integration
-    does not read (another sensor type); without this, such a bird would be
-    pulled on every tick and find nothing every time."""
+    The count change does not cut short the recheck interval once two pulls in
+    a row have found nothing. Movebank's count can move for data this
+    integration does not read (another sensor type); without this, such a bird
+    would be pulled on every tick and find nothing every time. One empty pull
+    is not enough: a pull that fetched data stores the count from the listing
+    made before it, so the next listing can show a change for records already
+    fetched, and the empty pull that follows must not hold an active bird back."""
     if entry is None or forced or now >= entry.due_at:
         return True
     if not (schedule_enabled and number_of_events is not None and number_of_events != entry.events_seen):
         return False
-    if entry.last_outcome == NOTHING_NEW and entry.last_success_at is not None:
+    if entry.last_outcome == NOTHING_NEW and entry.empty_streak >= 2 and entry.last_success_at is not None:
         return now >= entry.last_success_at + settings.PULL_RECHECK_INTERVAL_SECONDS
     return True
 
