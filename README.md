@@ -36,7 +36,10 @@ This is Gundi's integration for pulling data from Movebank Studies.
   reach. Config: `study_id`, `individual_ids` (1 to 50) and `start` (a past
   date, UTC). `study_id` must be the study this connection's Pull Observations
   action pulls, since that pull carries out the re-read; another study is
-  rejected. A `start` before an individual's first Movebank record is moved
+  rejected, and so is a connection whose scheduled pulling is turned off. Set
+  `cancel` to remove the listed individuals' queued re-reads instead (no
+  `start` needed): a running re-read stops after the window it is sending and
+  the individual returns to its regular pull. A `start` before an individual's first Movebank record is moved
   up to that record. For each listed individual it queues a re-read request from
   `start` and forces the individual due; individual IDs not in the study come
   back as `unknown_individual_ids`, and an individual that already has a
@@ -97,7 +100,8 @@ another service owns.
 - `GPS_SETTLING_HOURS` (default 72) — how far back GPS queries re-read, so fixes
   that reach Movebank late with earlier timestamps are not skipped.
 - `SETTLING_MAX_EVENTS` (default 5000) — caps the GPS re-read for dense tags:
-  the margin shrinks to the time this many events span at the tag's average rate.
+  the margin shrinks to the time this many events span at the tag's rate (the
+  faster of its lifetime average and the rate its reduced pull window implies).
 - `PULL_RECHECK_INTERVAL_SECONDS` (default 3600) — how long after a pull that
   found data a bird is checked again. Each consecutive empty pull doubles the
   wait, up to `PULL_SAFETY_INTERVAL_SECONDS`. A change in Movebank's event

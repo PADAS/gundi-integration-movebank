@@ -252,3 +252,12 @@ def test_reread_config_rejects_a_start_that_is_not_a_date():
     with pytest.raises(pydantic.ValidationError, match="start must be a date"):
         RereadIndividualsConfig(study_id="12345", individual_ids=["1"], start="next tuesday-ish")
     assert RereadIndividualsConfig(study_id="12345", individual_ids=["1"], start="2026-12-01").start == "2026-12-01"
+
+
+def test_reread_config_needs_a_start_unless_cancelling():
+    from app.actions.configurations import RereadIndividualsConfig
+    with pytest.raises(ValueError, match="start is required unless cancel is set"):
+        RereadIndividualsConfig(study_id="12345", individual_ids=["1"])
+    config = RereadIndividualsConfig(study_id="12345", individual_ids=["1"], cancel=True)
+    assert config.cancel is True and config.start is None
+    assert RereadIndividualsConfig(study_id="12345", individual_ids=["1"], start="2026-12-01").cancel is False

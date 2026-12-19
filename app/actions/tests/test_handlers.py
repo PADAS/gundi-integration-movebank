@@ -1,3 +1,4 @@
+import logging
 import json
 import time
 import asyncio
@@ -5159,3 +5160,154 @@ async def test_reread_starts_no_earlier_than_the_birds_first_record(
     floor = first_record - timedelta(seconds=settings.BACKFILL_START_CLAMP_MARGIN_SECONDS)
     assert calls[0]["timestamp_start"] == max(floor, datetime(2016, 1, 1, tzinfo=timezone.utc))
     assert calls[0]["timestamp_start"] > datetime(2020, 1, 1, tzinfo=timezone.utc)
+
+
+@pytest.mark.asyncio
+async def test_pull_carries_on_when_the_reread_request_cannot_be_read(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule, caplog
+):
+    # One Redis error on the request lookup must not fail the pull, and must not
+    # un-force the bird: its request may still be there.
+    mock_schedule.read_bird.return_value = (None, True)
+    mock_schedule.read_reread.side_effect = ConnectionError("redis blip")
+    mock_movebank_client.get_individual_events_by_time = make_events_generator(
+        [_gps_event(100, "2026-01-01 10:00:00.000")])
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    with caplog.at_level(logging.WARNING):
+        result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    assert result == {"observations_sent": 1}
+    assert "Could not read the re-read request" in caplog.text
+    assert not mock_schedule.swap_reread.called
+    assert not mock_schedule.clear_forced.called
+    assert _recorded(mock_schedule)[0] == "fetched"
+
+
+@pytest.mark.asyncio
+async def test_not_pullable_bird_is_skipped_when_the_reread_request_cannot_be_read(
+        integration, mock_auth_config, mock_state_store, mock_schedule
+):
+    mock_schedule.read_reread.side_effect = ConnectionError("redis blip")
+    config = _sub_action_config(individual_overrides={"timestamp_start": None})
+
+    result = await action_pull_events_for_individual(integration=integration, action_config=config)
+
+    assert result == {"skipped": "no_timestamp_start"}
+    assert _recorded(mock_schedule)[0] == "not_pullable"
+
+
+@pytest.mark.asyncio
+async def test_unforcing_a_bird_cannot_remove_the_flag_of_a_request_queued_meanwhile(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    # Forced with no request. The operator queues one after this pull looked: the
+    # un-force is a swap that expects "no request", so it does nothing.
+    mock_schedule.read_bird.return_value = (None, True)
+    key = (str(integration.id), "reread_request", "111")
+
+    async def _no_request_yet(integration_id, individual_id):
+        mock_state_store[key] = {"from": "2026-12-01T00:00:00+00:00"}  # queued right after the read
+        return None
+    mock_schedule.read_reread.side_effect = _no_request_yet
+    mock_movebank_client.get_individual_events_by_time = make_events_generator(
+        [_gps_event(100, "2026-01-01 10:00:00.000")])
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    mock_schedule.swap_reread.assert_awaited_once_with(str(integration.id), "111", expected=None, new=None)
+    assert mock_state_store[key] == {"from": "2026-12-01T00:00:00+00:00"}
+    assert not mock_schedule.clear_forced.called
+
+
+@pytest.mark.asyncio
+async def test_reread_action_rejects_a_connection_whose_scheduled_pull_is_off(
+        integration, mock_auth_config, reread_listing, mock_state_store, mock_schedule
+):
+    from app.actions.handlers import action_reread_individuals
+    integration.configurations[0].data["run_on_schedule"] = False
+
+    with pytest.raises(ValueError, match="Scheduled pulling is turned off"):
+        await action_reread_individuals(integration=integration, action_config=_reread_config())
+
+    assert _reread_key(integration, "1") not in mock_state_store
+
+
+@pytest.mark.asyncio
+async def test_reread_action_cancels_queued_requests(
+        integration, mock_auth_config, reread_listing, mock_state_store, mock_schedule
+):
+    from app.actions.configurations import RereadIndividualsConfig
+    from app.actions.handlers import action_reread_individuals
+    mock_state_store[_reread_key(integration, "1")] = {"from": "2026-12-01T00:00:00+00:00", "window_seconds": 60}
+    # Cancelling works whatever the pull settings are, and needs no Movebank call.
+    integration.configurations = []
+
+    result = await action_reread_individuals(
+        integration=integration,
+        action_config=RereadIndividualsConfig(study_id="12345", individual_ids=["1", "2"], cancel=True))
+
+    assert result == {"cancelled": ["1"], "not_queued": ["2"]}
+    assert _reread_key(integration, "1") not in mock_state_store
+    mock_schedule.clear_forced.assert_awaited_once_with(str(integration.id), "1")
+    assert not reread_listing.get_individuals_by_study.called
+
+
+@pytest.mark.asyncio
+async def test_cancelling_during_a_running_reread_stops_it_and_keeps_it_cancelled(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    _seed_reread(mock_state_store, integration)
+    key = (str(integration.id), "reread_request", "111")
+    gen, calls = _ranged_events_generator([
+        _gps_event(300, "2026-12-03 10:00:00"), _gps_event(301, "2026-12-10 10:00:00")])
+    mock_movebank_client.get_individual_events_by_time = gen
+
+    async def _operator_cancels(**kwargs):
+        mock_state_store.pop(key, None)
+        return []
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", side_effect=_operator_cancels)
+
+    result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    assert result == {"reread": "in_progress", "observations_sent": 1}
+    assert len(calls) == 1          # stopped after the window it was sending
+    assert key not in mock_state_store  # and did not write its progress back
+
+
+def test_a_reduced_window_stands_for_a_dense_tags_current_rate(mocker):
+    from app.actions.handlers import _events_per_hour_for_window
+    mocker.patch("app.actions.handlers.settings.MAX_RECORDS_PER_PULL_WINDOW", 2000)
+    assert _events_per_hour_for_window(timedelta(hours=1)) == 2000
+    assert _events_per_hour_for_window(timedelta(minutes=30)) == 4000
+
+
+@pytest.mark.asyncio
+async def test_gps_margin_is_sized_from_a_reduced_window_not_only_the_lifetime_rate(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store
+):
+    # A tag whose lifetime average is low but whose window was reduced to 30
+    # minutes (dense data now): the margin is SETTLING_MAX_EVENTS at today's
+    # rate, not the full 72 hours.
+    mocker.patch("app.actions.handlers.settings.MAX_RECORDS_PER_PULL_WINDOW", 2000)
+    mocker.patch("app.actions.handlers.settings.SETTLING_MAX_EVENTS", 5000)
+    cursor_ts = datetime(2026, 12, 8, 14, 0, tzinfo=timezone.utc)
+    state = IndividualState(individual_id="111", study_id="12345")
+    state.update_sensor_state(653, cursor_ts, 100)
+    state.window_seconds = 1800
+    mock_state_store[(str(integration.id), "pull_events_for_individual", "111")] = json.loads(state.json())
+    calls = []
+
+    async def _gen(**kwargs):
+        calls.append(kwargs)
+        return
+        yield
+    mock_movebank_client.get_individual_events_by_time = _gen
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    gps_calls = [c for c in calls if c["sensor_type_ids"] == [653]]
+    # 2000 per 30 min = 4000 events/hour, so 5000 events span 1.25 hours.
+    assert gps_calls[0]["timestamp_start"] == cursor_ts - timedelta(hours=1.25)

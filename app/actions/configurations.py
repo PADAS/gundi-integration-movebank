@@ -224,21 +224,37 @@ class RereadIndividualsConfig(GenericActionConfiguration, ExecutableActionMixin)
         min_items=1,
         max_items=50,
     )
-    start: str = Field(
-        ...,
+    start: Optional[str] = Field(
+        None,
         title="Start date",
         description="Re-read each individual's data from this date (e.g. 2026-12-01, UTC) up to "
-                    "where its regular pull has reached. Records already delivered are sent again.",
+                    "where its regular pull has reached. Records already delivered are sent again. "
+                    "Required unless cancelling.",
     )
-    ui_global_options = GlobalUISchemaOptions(order=["study_id", "individual_ids", "start"])
+    cancel: bool = Field(
+        False,
+        title="Cancel queued re-reads",
+        description="Remove the queued re-read for the listed individuals instead of queuing one. "
+                    "A re-read pauses an individual's regular pull until it finishes; cancelling "
+                    "returns it to its regular pull. The start date is ignored.",
+    )
+    ui_global_options = GlobalUISchemaOptions(order=["study_id", "individual_ids", "start", "cancel"])
 
     @classmethod
     def ui_schema(cls, *args, **kwargs):
         return _with_study_and_individual_pickers(super().ui_schema(*args, **kwargs))
 
+    @root_validator(skip_on_failure=True)
+    def _start_is_required_unless_cancelling(cls, values):
+        if not values.get("cancel") and not values.get("start"):
+            raise ValueError("start is required unless cancel is set")
+        return values
+
     @validator("start")
     def _start_is_a_date(cls, value):
         # Only the format is checked here; "in the past" is checked when the action runs.
+        if value is None:
+            return value
         try:
             parse_date(value)
         except (ValueError, OverflowError, TypeError):

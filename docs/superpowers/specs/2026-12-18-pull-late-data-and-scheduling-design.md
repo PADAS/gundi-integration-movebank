@@ -221,6 +221,17 @@ for no data. Also from that review: the re-read action rejects a study other
 than the one the connection pulls, and a re-read start is moved up to the
 bird's first Movebank record.
 
+Second code review (2026-12-18):
+- The re-read action has a `cancel` option that removes queued requests, and
+  it rejects a connection whose scheduled pulling is turned off.
+- A Redis error reading the re-read request does not fail a pull; the pull
+  carries on and leaves the request and forced flag for the next run.
+- Un-forcing a bird that has no request is the same atomic swap as every other
+  request write, so a request queued at that moment keeps its flag.
+- The GPS settling margin is sized from the faster of the tag's lifetime rate
+  and the rate its reduced pull window stands for, so a tag that now reports
+  much faster than its lifetime average does not re-read a huge margin.
+
 **Must verify before building (V2):** Movebank's per-individual
 `number_of_events` moves promptly when events arrive. The code comments say
 `timestamp_end` lags; the count may too. Check from runner logs (the count is

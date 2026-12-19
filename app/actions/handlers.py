@@ -70,6 +70,12 @@ BACKFILL_MAX_ATTEMPTS = 5
 MAX_RECORDS_PER_BACKFILL_STEP = 10000
 
 
+def _events_per_hour_for_window(window: timedelta) -> float:
+    """The event rate a reduced pull window stands for: a window is reduced
+    until it holds about MAX_RECORDS_PER_PULL_WINDOW records."""
+    return settings.MAX_RECORDS_PER_PULL_WINDOW / max(window.total_seconds() / 3600, 1e-6)
+
+
 def _query_start_for_sensor(sensor_type_id: int, sensor_start: datetime, minimum_event_id: int,
                             events_per_hour: float = 0.0) -> datetime:
     """Records can reach Movebank well after their timestamp, so the query
@@ -576,12 +582,12 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
     async def not_pullable(result, reason):
         """A bird that cannot be pulled cannot be re-read either: drop any queued
         re-read and its forced flag, or it would be triggered on every tick."""
-        reread_raw = await movebank_schedule.read_reread(integration_id, ind.id)
+        reread_raw, readable = await _reread_for_pull(integration_id, ind.id, log_reference)
         if reread_raw:
             logger.warning(f"Dropped the queued re-read for {log_reference} ({reread_raw}): {reason}.")
-            await movebank_schedule.swap_reread(integration_id, ind.id, expected=reread_raw, new=None)
-        elif forced:
-            await movebank_schedule.clear_forced(integration_id, ind.id)
+            await _settle_reread(integration_id, ind.id, expected=reread_raw, log_reference=log_reference)
+        elif forced and readable:
+            await _settle_reread(integration_id, ind.id, expected=None, log_reference=log_reference)
         # The listing count is stored so an unchanged count does not read as due.
         return await finish(result, movebank_schedule.NOT_PULLABLE, clear_waiting=True,
                             events_seen=events_at_trigger)
@@ -608,16 +614,16 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
                                       f"no supported sensor types in '{ind.sensor_type_ids}'")
 
         # An operator-queued re-read takes this whole run (a forced bird is always due).
-        reread_raw = await movebank_schedule.read_reread(integration_id, ind.id)
+        reread_raw, readable = await _reread_for_pull(integration_id, ind.id, log_reference)
         if reread_raw:
             reread_result = await _run_reread(
                 integration, action_config, reread_raw,
                 sensor_type_ids=sensor_type_ids, finish=finish, log_reference=log_reference)
             if reread_result is not None:
                 return reread_result
-        elif forced:
+        elif forced and readable:
             # Forced due with no request left (e.g. it was dropped): un-force, pull as usual.
-            await movebank_schedule.clear_forced(integration_id, ind.id)
+            await _settle_reread(integration_id, ind.id, expected=None, log_reference=log_reference)
 
         saved_state = await state_manager.get_state(integration_id, CURSOR_STATE_ACTION_ID, source_id=ind.id)
         try:
@@ -669,6 +675,10 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
             # A previous run found the density-based window too dense to send; keep
             # the smaller size it settled on.
             batch_window_size = min(batch_window_size, timedelta(seconds=individual_state.window_seconds))
+            # The lifetime average hides a tag that reports much faster now than
+            # it used to. A reduced window says how dense its data is today, so
+            # the GPS settling margin is sized from the faster of the two rates.
+            events_per_hour = max(events_per_hour, _events_per_hour_for_window(batch_window_size))
         min_window = timedelta(seconds=settings.MIN_BACKFILL_WINDOW_SECONDS)
 
         logger.info(
@@ -832,6 +842,7 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
                               * settings.BACKFILL_WINDOW_SHRINK_SAFETY)
                     batch_window_size = max(min_window, timedelta(seconds=shrunk))
                     individual_state.window_seconds = batch_window_size.total_seconds()
+                    events_per_hour = max(events_per_hour, _events_per_hour_for_window(batch_window_size))
                     await save_cursor_state()
                     logger.info(
                         f"Window for {log_reference} over cap ({len(observations)} > "
@@ -909,6 +920,30 @@ def _parse_utc(value) -> Optional[datetime]:
         return _ensure_utc(parse_date(value))
     except (TypeError, ValueError, OverflowError):
         return None
+
+
+async def _reread_for_pull(integration_id: str, individual_id: str, log_reference: str) -> tuple:
+    """The bird's stored re-read request for a pull: (request text or None,
+    whether it could be read). A Redis error must not fail the pull, so it reads
+    as "no request, not readable": the pull carries on as usual and leaves the
+    request and the forced flag alone for the next run."""
+    try:
+        return await movebank_schedule.read_reread(integration_id, individual_id), True
+    except Exception as exc:
+        logger.warning(f"Could not read the re-read request for {log_reference}; pulling as usual: {exc!r}")
+        return None, False
+
+
+async def _settle_reread(integration_id: str, individual_id: str, *, expected: Optional[str],
+                         log_reference: str) -> None:
+    """From a pull: remove the request if it is still `expected` and un-force the
+    bird, in one atomic step. With `expected` None the flag is removed only if
+    there is still no request, so a request queued at this moment keeps its
+    flag. A Redis error is logged, not raised; the next run tries again."""
+    try:
+        await movebank_schedule.swap_reread(integration_id, individual_id, expected=expected, new=None)
+    except Exception as exc:
+        logger.warning(f"Could not clear the re-read state for {log_reference}: {exc!r}")
 
 
 def _reread_request(raw: Optional[str]) -> dict:
@@ -1156,15 +1191,40 @@ def _reread_start(value: str) -> datetime:
     return start
 
 
+async def _cancel_rereads(integration_id: str, individual_ids) -> dict:
+    """Remove the queued re-read of each listed individual and un-force it. A
+    re-read that is running stops after the window it is sending, and the bird
+    goes back to its normal pull. Needs no Movebank call, and works whatever
+    the connection's pull settings are."""
+    cancelled, not_queued = [], []
+    for individual_id in dict.fromkeys(individual_ids):
+        for _ in range(5):
+            existing_raw = await movebank_schedule.read_reread(integration_id, individual_id)
+            if existing_raw is None:
+                not_queued.append(individual_id)
+                break
+            if await movebank_schedule.swap_reread(integration_id, individual_id, expected=existing_raw, new=None):
+                cancelled.append(individual_id)
+                break
+        else:
+            raise IntegrationRateLimitError(
+                f"The re-read request for individual {individual_id} kept changing; try again.")
+    logger.info(f"Re-read cancelled for {cancelled}; nothing queued for {not_queued}")
+    return {"cancelled": cancelled, "not_queued": not_queued}
+
+
 @action_title("(4) Re-read Movebank Data for Individuals")
 @activity_logger()
 async def action_reread_individuals(integration, action_config: RereadIndividualsConfig):
     """Queue a re-read from `start` for each listed individual and force it due.
     Nothing is fetched here: each individual's next pull carries out its re-read
     (see _run_reread). A queued request is only replaced by an earlier start.
+    With `cancel` set it removes the listed individuals' queued requests instead.
     The request and the forced flag are written in one atomic step; a Redis
     failure fails the action."""
     integration_id = str(integration.id)
+    if action_config.cancel:
+        return await _cancel_rereads(integration_id, action_config.individual_ids)
     start = _reread_start(action_config.start)
     # A re-read is carried out by this connection's own pull, which only ever
     # pulls its configured study. A request for another study would be stored
@@ -1178,6 +1238,10 @@ async def action_reread_individuals(integration, action_config: RereadIndividual
         raise ValueError(
             f"This connection pulls study {pulled_study}; a re-read for study {action_config.study_id} "
             "would never run. Use the connection that pulls that study.")
+    if not (pull_config.data or {}).get("run_on_schedule", True):
+        raise ValueError(
+            "Scheduled pulling is turned off for this connection (Pull Observations, 'run on schedule'), "
+            "so a re-read would not run. Turn it on first.")
 
     auth_config = client.get_auth_config(integration)
     mb_client = client.MovebankClient(
