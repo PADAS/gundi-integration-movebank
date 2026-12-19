@@ -5290,11 +5290,35 @@ async def test_cancelling_during_a_running_reread_stops_it_and_keeps_it_cancelle
     assert key not in mock_state_store  # and did not write its progress back
 
 
-def test_a_reduced_window_stands_for_a_dense_tags_current_rate(mocker):
-    from app.actions.handlers import _events_per_hour_for_window
-    mocker.patch("app.actions.handlers.settings.MAX_RECORDS_PER_PULL_WINDOW", 2000)
-    assert _events_per_hour_for_window(timedelta(hours=1)) == 2000
-    assert _events_per_hour_for_window(timedelta(minutes=30)) == 4000
+def test_observed_rate_counts_a_very_short_span_as_the_smallest_window(mocker):
+    from app.actions.handlers import _observed_events_per_hour
+    mocker.patch("app.actions.handlers.settings.MIN_BACKFILL_WINDOW_SECONDS", 300)
+    assert _observed_events_per_hour(2000, timedelta(hours=1)) == 2000
+    assert _observed_events_per_hour(600, timedelta(minutes=10)) == 3600
+    assert _observed_events_per_hour(10, timedelta(seconds=1)) == 120  # as if over 5 minutes
+
+
+def test_recent_rate_rises_stays_current_while_dense_and_ages_out(mocker):
+    from app.actions.handlers import _note_observed_rate, _recent_events_per_hour
+    mocker.patch("app.actions.handlers.settings.GPS_SETTLING_HOURS", 72)
+    t0 = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    state = IndividualState(individual_id="111", study_id="12345")
+    assert _recent_events_per_hour(state, t0) == 0
+
+    _note_observed_rate(state, 4000, t0)
+    assert _recent_events_per_hour(state, t0 + timedelta(hours=72)) == 4000
+    # A lower rate neither lowers it nor, below half, keeps it current.
+    _note_observed_rate(state, 1000, t0 + timedelta(hours=10))
+    assert (state.dense_events_per_hour, state.dense_rate_measured_at) == (4000, t0)
+    # Still about as dense: kept current, so it does not age out on a tag that stays dense.
+    _note_observed_rate(state, 3000, t0 + timedelta(hours=60))
+    assert _recent_events_per_hour(state, t0 + timedelta(hours=120)) == 4000
+    # The tag calms down: after the margin's length the old rate no longer counts,
+    # and the next window's rate replaces it.
+    later = t0 + timedelta(hours=60 + 73)
+    assert _recent_events_per_hour(state, later) == 0
+    _note_observed_rate(state, 1, later)
+    assert state.dense_events_per_hour == 1
 
 
 @pytest.mark.asyncio
@@ -5309,6 +5333,7 @@ async def test_gps_margin_is_sized_from_a_measured_dense_rate_not_only_the_lifet
     state = IndividualState(individual_id="111", study_id="12345")
     state.update_sensor_state(653, cursor_ts, 100)
     state.dense_events_per_hour = 4000
+    state.dense_rate_measured_at = datetime.now(tz=timezone.utc)
     mock_state_store[(str(integration.id), "pull_events_for_individual", "111")] = json.loads(state.json())
     calls = []
 
@@ -5425,7 +5450,9 @@ async def test_an_overfull_window_records_the_dense_rate(
 
     saved = IndividualState.parse_obj(mock_state_store[(str(integration.id), "pull_events_for_individual", "111")])
     assert saved.window_seconds is not None
-    assert saved.dense_events_per_hour == pytest.approx(2000 / (saved.window_seconds / 3600))
+    # The highest rate seen this run: the 3000 records of the 24-hour window that overflowed.
+    assert saved.dense_events_per_hour == pytest.approx(3000 / 24)
+    assert saved.dense_rate_measured_at is not None
 
 
 @pytest.mark.asyncio
@@ -5505,3 +5532,63 @@ async def test_reread_does_not_count_or_send_records_before_the_window_start(
     assert result == {"reread": "done", "observations_sent": 1}
     sent = [obs for call in mock_send.await_args_list for obs in call.kwargs["observations"]]
     assert [obs["recorded_at"] for obs in sent] == ["2026-12-13T10:00:00+00:00"]
+
+
+@pytest.mark.asyncio
+async def test_a_dense_rate_older_than_the_margin_no_longer_shortens_it(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store
+):
+    # The tag was dense four days ago and has been quiet since: the full margin is back.
+    cursor_ts = datetime(2026, 12, 8, 14, 0, tzinfo=timezone.utc)
+    state = IndividualState(individual_id="111", study_id="12345")
+    state.update_sensor_state(653, cursor_ts, 100)
+    state.dense_events_per_hour = 24000
+    state.dense_rate_measured_at = datetime.now(tz=timezone.utc) - timedelta(days=4)
+    mock_state_store[(str(integration.id), "pull_events_for_individual", "111")] = json.loads(state.json())
+    calls = []
+
+    async def _gen(**kwargs):
+        calls.append(kwargs)
+        return
+        yield
+    mock_movebank_client.get_individual_events_by_time = _gen
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    gps_calls = [c for c in calls if c["sensor_type_ids"] == [653]]
+    assert gps_calls[0]["timestamp_start"] == cursor_ts - timedelta(hours=72)
+
+
+@pytest.mark.asyncio
+async def test_a_resumed_scan_that_overflows_walks_the_stretch_again_from_the_cursor(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store
+):
+    # An earlier run found the stretch after the cursor empty and saved a resume
+    # point. The tag has since uploaded its backlog into that stretch. The first
+    # GPS query (margin to resume point plus one window) returns all of it, which
+    # no window size can reduce: the resume point is dropped and the stretch is
+    # read again from the cursor in ordinary windows.
+    mocker.patch("app.actions.handlers.settings.MAX_RECORDS_PER_PULL_WINDOW", 3)
+    cursor_ts = (datetime.now(tz=timezone.utc) - timedelta(days=20)).replace(microsecond=0)
+    state = IndividualState(individual_id="111", study_id="12345")
+    state.update_sensor_state(653, cursor_ts, 500)
+    state.scan_from = cursor_ts + timedelta(days=10)
+    key = (str(integration.id), "pull_events_for_individual", "111")
+    mock_state_store[key] = json.loads(state.json())
+    backlog = [_gps_event(600 + i, _fmt(cursor_ts + timedelta(days=1 + i))) for i in range(5)]
+    gen, calls = _movebank_records(backlog)
+    mock_movebank_client.get_individual_events_by_time = gen
+    mock_send = mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    gps_calls = [c for c in calls if c["sensor_type_ids"] == [653]]
+    # First: the resumed query, spanning from behind the cursor past the resume point.
+    assert gps_calls[0]["timestamp_end"] > cursor_ts + timedelta(days=10)
+    # Then: back at the cursor, one ordinary window.
+    assert gps_calls[1]["timestamp_start"] == cursor_ts - timedelta(hours=72)
+    assert gps_calls[1]["timestamp_end"] == cursor_ts + timedelta(days=5)
+    assert result["observations_sent"] == 5
+    assert max(len(c.kwargs["observations"]) for c in mock_send.await_args_list) <= 3
+    assert IndividualState.parse_obj(mock_state_store[key]).scan_from is None

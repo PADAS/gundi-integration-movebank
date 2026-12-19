@@ -105,8 +105,8 @@ another service owns.
   towards `MAX_RECORDS_PER_PULL_WINDOW` and never shrink the pull window.
 - `SETTLING_MAX_EVENTS` (default 5000) — caps the GPS re-read for dense tags:
   the margin shrinks to the time this many events span at the tag's rate (the
-  faster of its lifetime average and the rate measured when one of its pull
-  windows held too many records to send).
+  faster of its lifetime average and the highest rate measured from its pull
+  windows within the last `GPS_SETTLING_HOURS`).
 - `PULL_RECHECK_INTERVAL_SECONDS` (default 3600) — how long after a pull that
   found data a bird is checked again. Each consecutive empty pull doubles the
   wait, up to `PULL_SAFETY_INTERVAL_SECONDS`. A change in Movebank's event

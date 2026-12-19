@@ -70,10 +70,34 @@ BACKFILL_MAX_ATTEMPTS = 5
 MAX_RECORDS_PER_BACKFILL_STEP = 10000
 
 
-def _events_per_hour_for_window(window: timedelta) -> float:
-    """The event rate a window reduced for density stands for: such a window is
-    reduced until it holds about MAX_RECORDS_PER_PULL_WINDOW records."""
-    return settings.MAX_RECORDS_PER_PULL_WINDOW / max(window.total_seconds() / 3600, 1e-6)
+def _observed_events_per_hour(count: int, span: timedelta) -> float:
+    """The rate `count` records over `span` stand for. A span shorter than the
+    smallest pull window is counted as that window, so a handful of records in a
+    few seconds does not read as a very dense tag."""
+    seconds = max(span.total_seconds(), settings.MIN_BACKFILL_WINDOW_SECONDS)
+    return count / seconds * 3600
+
+
+def _recent_events_per_hour(state, now: datetime) -> float:
+    """The tag's recently measured rate, or 0 when there is none or it is older
+    than the GPS settling margin it is used to size."""
+    if not state.dense_events_per_hour or state.dense_rate_measured_at is None:
+        return 0.0
+    age = now - _ensure_utc(state.dense_rate_measured_at)
+    return state.dense_events_per_hour if age <= timedelta(hours=settings.GPS_SETTLING_HOURS) else 0.0
+
+
+def _note_observed_rate(state, observed: float, now: datetime) -> None:
+    """Fold one window's rate into the tag's recent rate: a higher rate (or any
+    rate, once the stored one has aged out) replaces it; a rate at least half
+    as high keeps it current. A tag that stays dense therefore keeps its rate,
+    and one that calms down loses it after GPS_SETTLING_HOURS."""
+    recent = _recent_events_per_hour(state, now)
+    if observed >= recent:
+        state.dense_events_per_hour = observed
+        state.dense_rate_measured_at = now
+    elif observed >= recent / 2:
+        state.dense_rate_measured_at = now
 
 
 def _query_start_for_sensor(sensor_type_id: int, sensor_start: datetime, minimum_event_id: int,
@@ -682,12 +706,11 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
             # A previous run found the density-based window too dense to send; keep
             # the smaller size it settled on.
             batch_window_size = min(batch_window_size, timedelta(seconds=individual_state.window_seconds))
-        if individual_state.dense_events_per_hour:
-            # The lifetime average hides a tag that reports much faster now than
-            # it used to. The GPS settling margin is sized from the faster of that
-            # average and the rate measured when a window was too dense to send.
-            # A window reduced only because a fetch was slow does not count.
-            events_per_hour = max(events_per_hour, individual_state.dense_events_per_hour)
+        # The lifetime average hides a tag that reports much faster now than it
+        # used to. The GPS settling margin is sized from the faster of that average
+        # and the rate recently measured from the windows read. A window reduced
+        # only because a fetch was slow does not count.
+        events_per_hour = max(events_per_hour, _recent_events_per_hour(individual_state, now))
         min_window = timedelta(seconds=settings.MIN_BACKFILL_WINDOW_SECONDS)
 
         logger.info(
@@ -877,15 +900,34 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
                 # settling margin are not this window's density: shrinking the
                 # window does not reduce them, and the smaller window would then be
                 # read as a denser tag and cut the margin short of those very records.
+                if forward_count > settings.MAX_RECORDS_PER_PULL_WINDOW and resume_from:
+                    # This run resumed after a stretch an earlier run found empty.
+                    # A sensor that re-reads its settling margin queries from behind
+                    # its cursor, so that query spans the whole stretch, and the
+                    # stretch now holds data (a tag back in coverage uploading its
+                    # backlog). Shrinking the window only moves the end of that
+                    # query. Give up the resume point and walk the stretch again
+                    # from the cursors, in windows the guard below can shrink.
+                    logger.info(
+                        f"Window for {log_reference} over cap ({forward_count} > "
+                        f"{settings.MAX_RECORDS_PER_PULL_WINDOW}) on a resumed scan: the skipped stretch now "
+                        "holds data; scanning it again from the cursor")
+                    resume_from = None
+                    individual_state.scan_from = None
+                    current_window_start = earliest_start
+                    await save_cursor_state()
+                    continue
                 if forward_count > settings.MAX_RECORDS_PER_PULL_WINDOW and batch_window_size > min_window:
+                    _note_observed_rate(
+                        individual_state,
+                        _observed_events_per_hour(forward_count, end_at - current_window_start),
+                        datetime.now(tz=timezone.utc))
+                    events_per_hour = max(events_per_hour, individual_state.dense_events_per_hour)
                     shrunk = (batch_window_size.total_seconds()
                               * settings.MAX_RECORDS_PER_PULL_WINDOW / forward_count
                               * settings.BACKFILL_WINDOW_SHRINK_SAFETY)
                     batch_window_size = max(min_window, timedelta(seconds=shrunk))
                     individual_state.window_seconds = batch_window_size.total_seconds()
-                    individual_state.dense_events_per_hour = max(
-                        individual_state.dense_events_per_hour or 0.0, _events_per_hour_for_window(batch_window_size))
-                    events_per_hour = max(events_per_hour, individual_state.dense_events_per_hour)
                     await save_cursor_state()
                     logger.info(
                         f"Window for {log_reference} over cap ({forward_count} > "
@@ -910,6 +952,12 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
                 _advance_watermarks(individual_state, events, sensor_type_ids, sensor_type_timestamps, minimum_event_ids)
                 if window_reads_gps_margin:
                     gps_margin_read = True
+                if forward_count:
+                    # Saved with the cursors below (events were processed).
+                    _note_observed_rate(
+                        individual_state,
+                        _observed_events_per_hour(forward_count, end_at - current_window_start),
+                        datetime.now(tz=timezone.utc))
 
                 logger.info(
                     f"Processed Movebank data for {log_reference}: {len(observations)} observations, "

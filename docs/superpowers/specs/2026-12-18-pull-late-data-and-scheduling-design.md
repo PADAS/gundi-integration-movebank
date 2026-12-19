@@ -231,6 +231,21 @@ PR review, fourth round (2026-12-19), both about the GPS settling re-read:
   cap. Counting them shrank the pull window, which was then read as a denser
   tag and cut the margin short of those same fixes.
 
+Fourth code review (2026-12-19):
+- The tag's recent rate is measured from every window sent (and from one that
+  overflows), kept current while the tag stays about as dense, and ignored once
+  it is older than `GPS_SETTLING_HOURS`. Keeping the highest rate ever seen
+  left a tag that was dense once with a very short margin for good.
+- A run that resumes after an empty stretch and finds its first window over
+  the cap drops the resume point and reads the stretch again from the cursors
+  in ordinary windows. The margin query of a resumed run spans the whole
+  stretch, so a backlog uploaded into it came back in one request that no
+  window size could reduce.
+- Left as they are, by decision: every run re-reads the margin (reading it
+  less often is unsound with an event-id cursor; it would need delivered-id
+  tracking), and a bird that just fetched data waits the recheck interval
+  unless its event count changes.
+
 Third code review (2026-12-19):
 - The rate used to size the GPS margin for a tag that sped up is measured
   when a window overflows and stored on its own (`dense_events_per_hour`). It
