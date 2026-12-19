@@ -379,19 +379,36 @@ async def test_within_grace_never_swallows_a_cancellation():
 
 
 @pytest.mark.asyncio
-async def test_within_grace_cancels_the_command_when_the_caller_is_cancelled():
-    stopped = []
+async def test_clean_up_finishes_when_the_caller_is_cancelled_meanwhile(mock_redis):
+    # A cancellation that lands while a slot is being given back must not
+    # abandon the release: the slot would stay taken until it expires.
+    entered, released = asyncio.Event(), []
+
+    async def _slow_zrem(*_args):
+        entered.set()
+        await asyncio.sleep(0.05)
+        released.append(True)
+    mock_redis.zrem = AsyncMock(side_effect=_slow_zrem)
+
+    async def _use_slot():
+        async with movebank_slot("u"):
+            pass
+    await _cancel_once_entered(_use_slot(), entered)
+    assert released == [True]
+
+
+@pytest.mark.asyncio
+async def test_within_grace_abandons_a_hung_command_when_the_caller_is_cancelled(mocker):
+    mocker.patch("app.services.movebank_connections.CANCEL_GRACE_SECONDS", 0.05)
+    entered, stopped = asyncio.Event(), []
 
     async def _hung():
+        entered.set()
         try:
             await asyncio.sleep(3600)
         except asyncio.CancelledError:
             stopped.append(True)
             raise
-    task = asyncio.ensure_future(movebank_connections.within_grace(_hung()))
-    await asyncio.sleep(0.01)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    await _cancel_once_entered(movebank_connections.within_grace(_hung()), entered)
     await asyncio.sleep(0)
     assert stopped == [True]

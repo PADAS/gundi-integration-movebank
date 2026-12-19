@@ -58,7 +58,9 @@ async def within_grace(awaitable):
     raise asyncio.TimeoutError. For clean-up commands (giving back a slot,
     removing a marker): the Redis client has no timeout of its own, and a
     Redis that stopped answering must not hold a finished or cancelled run
-    open. What was not cleaned up expires on its own.
+    open. What was not cleaned up expires on its own. A caller cancelled
+    meanwhile still gets its clean-up: the command is given the same limit to
+    finish before the cancellation goes on.
 
     Not asyncio.wait_for: on Python 3.10 it returns the result, and loses the
     cancellation, when the caller is cancelled in the same loop step in which
@@ -67,7 +69,18 @@ async def within_grace(awaitable):
     try:
         done, _ = await asyncio.wait({task}, timeout=CANCEL_GRACE_SECONDS)
     except asyncio.CancelledError:
-        task.cancel()
+        # Cancelled during the clean-up: let the command finish first (within
+        # the same limit), or what it was removing would stay until it expires.
+        # A second cancellation stops the wait.
+        if not task.done():
+            try:
+                await asyncio.wait({task}, timeout=CANCEL_GRACE_SECONDS)
+            except asyncio.CancelledError:
+                pass
+            if not task.done():
+                task.cancel()
+        if task.done() and not task.cancelled():
+            task.exception()  # mark it retrieved; the cancellation is what is raised
         raise
     if not done:
         task.cancel()
