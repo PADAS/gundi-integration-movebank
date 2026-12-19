@@ -900,18 +900,7 @@ async def test_pull_events_respects_max_records_cap(
     # 15-day lookback with the default 5-day window => 3 windows would run,
     # but 1200 events per window crosses the 2000 cap after window 2.
     gen, calls = make_counting_events_generator(1200)
-    margin_reads = []
-
-    async def _forward_windows_only(**kwargs):
-        # The counting generator ignores the range it is asked for. The second
-        # window's settling re-read (which ends at the cursor, far in the past)
-        # has nothing new to return.
-        if kwargs["timestamp_end"] < datetime.now(tz=timezone.utc) - timedelta(days=30):
-            margin_reads.append(kwargs)
-            return
-        async for event in gen(**kwargs):
-            yield event
-    mock_movebank_client.get_individual_events_by_time = _forward_windows_only
+    mock_movebank_client.get_individual_events_by_time = gen
     mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
 
     result = await action_pull_events_for_individual(
@@ -919,8 +908,9 @@ async def test_pull_events_respects_max_records_cap(
         action_config=_sub_action_config(maximum_lookback_hours=360),
     )
     assert result["observations_sent"] == 2400
-    assert calls["count"] == 2  # third window never ran
-    assert len(margin_reads) == 1  # the second window re-read the margin before sending
+    # Window 1, then window 2 twice (once from the cursor, then again from the
+    # settling margin because it returned records); the third window never ran.
+    assert calls["count"] == 3
 
 
 def make_sized_events_generator(sizes):
@@ -5381,10 +5371,10 @@ async def test_a_late_fix_arriving_between_two_windows_of_a_run_is_not_lost(
     gps_state = IndividualState.parse_obj(
         mock_state_store[(str(integration.id), "pull_events_for_individual", "111")]).get_sensor_state(653)
     assert gps_state.highest_event_id == 103
-    # Window 2's margin re-read ends at the cursor as it stood after window 1.
-    margin_reads = [c for c in calls[1:] if c["timestamp_end"] == cursor_ts + timedelta(days=1)]
-    assert len(margin_reads) == 1
-    assert margin_reads[0]["timestamp_start"] == cursor_ts + timedelta(days=1) - timedelta(hours=72)
+    # Window 2 was read again as one query from the settling margin to its end.
+    rereads = [c for c in calls[1:] if c["timestamp_start"] == cursor_ts + timedelta(days=1) - timedelta(hours=72)]
+    assert len(rereads) == 1
+    assert rereads[0]["timestamp_end"] == cursor_ts + timedelta(days=10)
 
 
 @pytest.mark.asyncio
@@ -5592,3 +5582,67 @@ async def test_a_resumed_scan_that_overflows_walks_the_stretch_again_from_the_cu
     assert result["observations_sent"] == 5
     assert max(len(c.kwargs["observations"]) for c in mock_send.await_args_list) <= 3
     assert IndividualState.parse_obj(mock_state_store[key]).scan_from is None
+
+
+@pytest.mark.asyncio
+async def test_fixes_arriving_while_a_later_window_is_being_read_are_not_lost(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store
+):
+    # Window 2 is first read from the cursor and returns id 110. Before it is
+    # read again, two more fixes reach Movebank: id 111 with a timestamp inside
+    # window 2 (earlier than 110), and id 112 behind the cursor. The second read
+    # covers the margin AND the window in one query, so both are in it. Reading
+    # only the margin the second time would send 110 and 112, move the cursors
+    # past 111, and lose it.
+    cursor_ts = (datetime.now(tz=timezone.utc) - timedelta(days=10)).replace(microsecond=0)
+    _seed_gps_cursor(mock_state_store, integration, cursor_ts, 100)
+    records = [_gps_event(101, _fmt(cursor_ts + timedelta(days=1))),
+               _gps_event(110, _fmt(cursor_ts + timedelta(days=6)))]
+    inner, calls = _movebank_records(records)
+    in_window_ts, behind_cursor_ts = cursor_ts + timedelta(days=5, hours=12), cursor_ts - timedelta(hours=1)
+
+    async def _gen(**kwargs):
+        async for event in inner(**kwargs):
+            yield event
+        if len(calls) == 2:  # right after window 2's first read
+            records.append(_gps_event(111, _fmt(in_window_ts)))
+            records.append(_gps_event(112, _fmt(behind_cursor_ts)))
+    mock_movebank_client.get_individual_events_by_time = _gen
+    mock_send = mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    sent_at = [obs["recorded_at"] for call in mock_send.await_args_list for obs in call.kwargs["observations"]]
+    assert result["observations_sent"] == 4
+    assert in_window_ts.isoformat() in sent_at and behind_cursor_ts.isoformat() in sent_at
+    assert len(sent_at) == len(set(sent_at))  # 110 came back in both reads and is sent once
+
+
+@pytest.mark.asyncio
+async def test_late_fixes_are_sent_before_an_over_cap_window_is_discarded(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store
+):
+    # The first window holds a late fix 60 hours behind the cursor and too many
+    # new records. The window is discarded and retried smaller, and the denser
+    # rate just measured shortens the margin the retry reads. The late fix was
+    # already fetched: it is sent before the discard, once.
+    mocker.patch("app.actions.handlers.settings.MAX_RECORDS_PER_PULL_WINDOW", 3)
+    mocker.patch("app.actions.handlers.settings.SETTLING_MAX_EVENTS", 1)  # any measured rate cuts the margin hard
+    cursor_ts = (datetime.now(tz=timezone.utc) - timedelta(days=2)).replace(microsecond=0)
+    _seed_gps_cursor(mock_state_store, integration, cursor_ts, 500)
+    late_ts = cursor_ts - timedelta(hours=60)
+    newer = [_gps_event(950 + i, _fmt(cursor_ts + timedelta(hours=1 + 8 * i))) for i in range(5)]
+    gen, calls = _movebank_records([_gps_event(900, _fmt(late_ts)), *newer])
+    mock_movebank_client.get_individual_events_by_time = gen
+    mock_send = mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    sent_at = [obs["recorded_at"] for call in mock_send.await_args_list for obs in call.kwargs["observations"]]
+    assert sent_at.count(late_ts.isoformat()) == 1
+    assert mock_send.await_args_list[0].kwargs["observations"][0]["recorded_at"] == late_ts.isoformat()
+    assert result["observations_sent"] == 6
+    assert len(sent_at) == len(set(sent_at)) == 6
+    # The retry did read a shorter margin, one that no longer reaches the late fix.
+    gps_calls = [c for c in calls if c["sensor_type_ids"] == [653]]
+    assert gps_calls[1]["timestamp_start"] > late_ts

@@ -231,6 +231,17 @@ PR review, fourth round (2026-12-19), both about the GPS settling re-read:
   cap. Counting them shrank the pull window, which was then read as a denser
   tag and cut the margin short of those same fixes.
 
+PR review, fifth round (2026-12-19):
+- A later window that returned GPS records is read again as one query from
+  the start of the settling margin through the end of the window, and only
+  that answer is used. Reading the window and the margin as two queries left a
+  gap: a fix arriving between them with a timestamp inside the window was in
+  neither, and the cursors then moved past it.
+- Before an over-cap window is discarded, the late fixes it fetched from the
+  margin are sent and the event-id cursors moved past them. The denser rate
+  measured from that window shortens the margin, so the retry might not see
+  them again.
+
 Fourth code review (2026-12-19):
 - The tag's recent rate is measured from every window sent (and from one that
   overflows), kept current while the tag stays about as dense, and ignored once

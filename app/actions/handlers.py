@@ -736,12 +736,38 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
         # window queries from the cursor first, so a dormant dense tag does not
         # re-download the margin on every (often empty, small) window; only when
         # that window returns GPS events, and is therefore about to move the
-        # event-id cursor, is the margin read again before anything is sent. A
+        # cursors, is it read again as one query that starts at the margin. A
         # late fix that reached Movebank since the previous query would otherwise
         # fall below the id cursor and never be picked up.
         gps_id = MovebankClient.MOVEBANK_SENSOR_TYPE_LABEL_TO_ID["gps"]
         gps_margin_read = False
         fetched_any = False  # a window this run returned events and was sent
+
+        async def send_late_fixes(events, late_flags):
+            """Before a fetched window is discarded for being too dense: send the
+            late fixes it brought from the settling margin and move the event-id
+            cursors past them. They do not depend on the window's size, and the
+            retry may not see them again: the denser rate just measured shortens
+            the margin. The timestamp cursors do not move (late fixes are at or
+            before them); newer records are kept whatever their id, so raising the
+            id cursors hides nothing that is still unsent."""
+            nonlocal total_observations_sent, fetched_any
+            late_events = [event for event, is_late in zip(events, late_flags) if is_late]
+            if not late_events:
+                return
+            late_observations = [
+                obs for event in late_events
+                if (obs := build_observation(
+                    event=event, device_name=device_name, subject_type=action_config.subject_type)) is not None
+            ]
+            for batch in chunks(late_observations, settings.OBSERVATIONS_BATCH_SIZE):
+                await send_observations_to_gundi(observations=batch, integration_id=integration_id)
+            _advance_watermarks(
+                individual_state, late_events, sensor_type_ids, sensor_type_timestamps, minimum_event_ids)
+            total_observations_sent += len(late_observations)
+            fetched_any = True
+            logger.info(
+                f"Sent {len(late_observations)} late records for {log_reference} ahead of an over-cap window.")
 
         async def save_cursor_state():
             nonlocal saved_scan_from
@@ -807,7 +833,7 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
                         # before its event-id cursor moves past them.
                         query_start = max(query_start, resume_from)
                     count = 0
-                    seen_event_ids = set()
+                    first_index = len(events)  # where this sensor's records start
                     queries = [(query_start, end_at)]
                     try:
                         while queries:
@@ -826,10 +852,6 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
                                 ):
                                     if not _keep_pulled_event(event, sensor_start, minimum_event_ids[sensor_type_id]):
                                         continue
-                                    event_id = event.get("event_id")
-                                    if event_id is not None and event_id in seen_event_ids:
-                                        continue  # the two ranges meet at the cursor
-                                    seen_event_ids.add(event_id)
                                     events.append(event)  # single combined list; no per-sensor copy
                                     # Late only where a margin was re-read: a sensor with
                                     # no earlier records has none, and its first records
@@ -838,10 +860,19 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
                                                       and not _is_newer_than_cursor(event, sensor_start))
                                     count += 1
                             if margin_deferred and count and margin_start < sensor_start:
-                                # This window will move the GPS event-id cursor: read the
-                                # settling margin now, against the id cursor as it still is.
+                                # This window will move the GPS cursors. Read it again
+                                # as one query from the start of the settling margin
+                                # through the end of the window, and use only that
+                                # answer. One query is one moment in Movebank: anything
+                                # that reaches Movebank after it gets a higher event id
+                                # than everything in it, so the next query's id rule
+                                # still lets it through. Two queries (the window, then
+                                # the margin) would leave a gap: a fix arriving between
+                                # them with a timestamp inside the window is in neither.
                                 margin_deferred = False
-                                queries.append((margin_start, sensor_start))
+                                del events[first_index:], late_flags[first_index:]
+                                count = 0
+                                queries.append((margin_start, end_at))
                     except NoConnectionSlot:
                         # Budget exhausted (e.g. a backfill is saturating it). Prior
                         # windows already persisted their cursors, so skip cleanly and
@@ -912,12 +943,14 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
                         f"Window for {log_reference} over cap ({forward_count} > "
                         f"{settings.MAX_RECORDS_PER_PULL_WINDOW}) on a resumed scan: the skipped stretch now "
                         "holds data; scanning it again from the cursor")
+                    await send_late_fixes(events, late_flags)
                     resume_from = None
                     individual_state.scan_from = None
                     current_window_start = earliest_start
                     await save_cursor_state()
                     continue
                 if forward_count > settings.MAX_RECORDS_PER_PULL_WINDOW and batch_window_size > min_window:
+                    await send_late_fixes(events, late_flags)
                     _note_observed_rate(
                         individual_state,
                         _observed_events_per_hour(forward_count, end_at - current_window_start),

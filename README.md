@@ -100,9 +100,11 @@ another service owns.
   queries re-read, since those records can arrive hours late.
 - `GPS_SETTLING_HOURS` (default 72) — how far back GPS queries re-read, so fixes
   that reach Movebank late with earlier timestamps are not skipped. The margin
-  is read with the first GPS query of a run, and again before any later window
-  that returned GPS records is sent. Late fixes found there do not count
-  towards `MAX_RECORDS_PER_PULL_WINDOW` and never shrink the pull window.
+  is read with the first GPS query of a run, and a later window that returned
+  GPS records is read again from the margin before it is sent. Late fixes
+  found there do not count towards `MAX_RECORDS_PER_PULL_WINDOW`, never shrink
+  the pull window, and are sent even when the window itself is discarded for
+  being too dense.
 - `SETTLING_MAX_EVENTS` (default 5000) — caps the GPS re-read for dense tags:
   the margin shrinks to the time this many events span at the tag's rate (the
   faster of its lifetime average and the highest rate measured from its pull
