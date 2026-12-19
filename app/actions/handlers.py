@@ -986,11 +986,13 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
                 if window_reads_gps_margin:
                     gps_margin_read = True
                 if forward_count:
-                    # Saved with the cursors below (events were processed).
+                    # Saved with the cursors below (events were processed). The rest of
+                    # this run sizes its margin from it too.
                     _note_observed_rate(
                         individual_state,
                         _observed_events_per_hour(forward_count, end_at - current_window_start),
                         datetime.now(tz=timezone.utc))
+                    events_per_hour = max(events_per_hour, individual_state.dense_events_per_hour or 0.0)
 
                 logger.info(
                     f"Processed Movebank data for {log_reference}: {len(observations)} observations, "
@@ -1128,11 +1130,20 @@ async def _run_reread(integration, action_config: PullEventsForIndividualConfig,
         logger.warning(f"Unreadable cursor state for {log_reference}; re-reading up to now.")
         cursor_state = None
     # Each sensor stops at its own cursor: one stale or pinned cursor must not cut
-    # the others' range short.
-    sensor_stop = {}
+    # the others' range short. A sensor with no cursor stops at "now" as it was
+    # when the re-read first ran, kept in the request: the regular pull is paused
+    # meanwhile, so a stop that moved to the present on every run could stay ahead
+    # of the re-read for good on a tag that reports faster than it can be re-sent.
+    saved_stops = request.get("stops") if isinstance(request.get("stops"), dict) else {}
+    sensor_stop, fixed_stops = {}, {}
     for stid in sensor_type_ids:
         ts = cursor_state.get_sensor_state(stid).latest_timestamp if cursor_state is not None else None
-        sensor_stop[stid] = _ensure_utc(ts) if ts is not None else now
+        if ts is not None:
+            sensor_stop[stid] = _ensure_utc(ts)
+            continue
+        stop = _parse_utc(saved_stops.get(str(stid))) or now
+        sensor_stop[stid] = stop
+        fixed_stops[str(stid)] = stop.isoformat()
 
     window_start = _parse_utc(request.get("from"))
     if window_start is not None:
@@ -1191,6 +1202,8 @@ async def _run_reread(integration, action_config: PullEventsForIndividualConfig,
             saved["start"] = request["start"]  # the operator's date; `from` is progress
         if reduced_seconds is not None:
             saved["window_seconds"] = reduced_seconds
+        if fixed_stops:
+            saved["stops"] = fixed_stops
         return saved
 
     logger.info(
@@ -1439,6 +1452,8 @@ async def action_reread_individuals(integration, action_config: RereadIndividual
             if existing.get("window_seconds"):
                 # Keep a window size a running re-read already had to reduce for this bird.
                 new_request["window_seconds"] = existing["window_seconds"]
+            if existing.get("stops"):
+                new_request["stops"] = existing["stops"]  # and where it was going to stop
             if await movebank_schedule.swap_reread(
                     integration_id, individual_id, expected=existing_raw, new=_reread_json(new_request)):
                 queued.append(individual_id)  # the swap also forces the bird due

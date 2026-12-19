@@ -5646,3 +5646,74 @@ async def test_late_fixes_are_sent_before_an_over_cap_window_is_discarded(
     # The retry did read a shorter margin, one that no longer reaches the late fix.
     gps_calls = [c for c in calls if c["sensor_type_ids"] == [653]]
     assert gps_calls[1]["timestamp_start"] > late_ts
+
+
+@pytest.mark.asyncio
+async def test_reread_of_a_sensor_without_a_cursor_keeps_its_first_stop_across_runs(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    # No cursor state: the re-read stops at "now". That moment is fixed on the
+    # first run and stored, so later runs do not chase the present.
+    mocker.patch("app.actions.handlers.MAXIMUM_RECORDS_PER_INDIVIDUAL", 1)
+    key = (str(integration.id), "reread_request", "111")
+    reread_from = (datetime.now(tz=timezone.utc) - timedelta(days=12)).replace(microsecond=0)
+    mock_state_store[key] = {"from": reread_from.isoformat()}
+    events = [_gps_event(300 + i, _fmt(reread_from + timedelta(days=1 + 5 * i))) for i in range(3)]
+    gen, calls = _movebank_records(events)
+    mock_movebank_client.get_individual_events_by_time = gen
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    first = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+    assert first == {"reread": "in_progress", "observations_sent": 1}
+    stops = mock_state_store[key]["stops"]
+    assert "653" in stops
+    first_stop = datetime.fromisoformat(stops["653"])
+
+    # A later run, with a fixed clock well after the first: the stop has not moved.
+    for _ in range(4):
+        result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+        if result.get("reread") == "done":
+            break
+        assert mock_state_store[key]["stops"] == stops
+    assert result["reread"] == "done"
+    assert max(c["timestamp_end"] for c in calls) == first_stop
+
+
+@pytest.mark.asyncio
+async def test_reread_action_keeps_the_fixed_stops_when_it_moves_the_start_earlier(
+        integration, mock_auth_config, reread_listing, mock_state_store, mock_schedule
+):
+    from app.actions.handlers import action_reread_individuals
+    stops = {"653": "2026-12-15T00:00:00+00:00"}
+    mock_state_store[_reread_key(integration, "1")] = {"from": "2026-12-10T00:00:00+00:00", "stops": stops}
+
+    await action_reread_individuals(integration=integration, action_config=_reread_config())
+
+    assert mock_state_store[_reread_key(integration, "1")]["stops"] == stops
+
+
+@pytest.mark.asyncio
+async def test_a_sent_window_sizes_the_margin_for_the_rest_of_the_run(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store
+):
+    # Window 1 turns out dense (4 records in 5 days against SETTLING_MAX_EVENTS=1
+    # makes any measured rate cut the margin). Window 2's re-read then starts
+    # from the shorter margin, not from 72 hours back.
+    mocker.patch("app.actions.handlers.settings.SETTLING_MAX_EVENTS", 1)
+    cursor_ts = (datetime.now(tz=timezone.utc) - timedelta(days=10)).replace(microsecond=0)
+    _seed_gps_cursor(mock_state_store, integration, cursor_ts, 100)
+    records = [_gps_event(101 + i, _fmt(cursor_ts + timedelta(days=1 + i))) for i in range(4)]
+    records.append(_gps_event(200, _fmt(cursor_ts + timedelta(days=6))))
+    gen, calls = _movebank_records(records)
+    mock_movebank_client.get_individual_events_by_time = gen
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    assert result["observations_sent"] == 5
+    new_cursor = cursor_ts + timedelta(days=4)
+    window_two_reads = [c for c in calls if c["sensor_type_ids"] == [653]
+                        and c["timestamp_end"] == cursor_ts + timedelta(days=10)]
+    assert len(window_two_reads) == 2  # from the cursor, then again from the margin
+    reread_start = min(c["timestamp_start"] for c in window_two_reads)
+    assert new_cursor - timedelta(hours=72) < reread_start < new_cursor

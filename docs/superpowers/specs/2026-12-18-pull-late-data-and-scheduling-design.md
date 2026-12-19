@@ -357,7 +357,9 @@ the pull's coverage floor. Add a small operator action.
   `window_seconds`, a window size a re-read had to reduce.
 - The next pull for that bird, seeing the request, scans from there with
   `minimum_event_id = 1` for every sensor, each sensor up to its own cursor
-  (a sensor whose cursor is at or before `from` is skipped), window by window
+  (a sensor whose cursor is at or before `from` is skipped; a sensor with no
+  cursor stops at the time the re-read first ran, stored in the request as
+  `stops` so later runs do not chase the present), window by window
   under the existing per-run caps, advancing the request's `from` as windows
   complete and deleting the request when it passes the sensor cursors. Normal cursors are untouched
   and never move backward.
