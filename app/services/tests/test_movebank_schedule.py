@@ -426,3 +426,47 @@ def test_one_empty_pull_after_a_fetch_does_not_hold_back_a_changed_count(mocker)
     second_empty = _entry(due_at=1000 + 7200, last_success_at=1000, events_seen=10,
                           last_outcome=NOTHING_NEW, empty_streak=2)
     assert not is_due(second_empty, now=1600, **kw)
+
+
+# --- The per-bird "pull in flight" marker ---
+
+@pytest.mark.asyncio
+async def test_claim_pull_is_one_script_with_the_runs_token_and_lifetime(mock_redis):
+    assert await movebank_schedule.claim_pull(INTEGRATION, "b1", token="t1", ttl_seconds=660) is True
+    assert mock_redis.eval.await_args.args == (
+        movebank_schedule._CLAIM_PULL, 1, movebank_schedule.pull_marker_key(INTEGRATION, "b1"), "t1", 660)
+    mock_redis.eval = AsyncMock(return_value=0)
+    assert await movebank_schedule.claim_pull(INTEGRATION, "b1", token="t2", ttl_seconds=660) is False
+
+
+@pytest.mark.asyncio
+async def test_release_pull_is_one_script_with_the_runs_token(mock_redis):
+    assert await movebank_schedule.release_pull(INTEGRATION, "b1", token="t1") is True
+    assert mock_redis.eval.await_args.args == (
+        movebank_schedule._RELEASE_PULL, 1, movebank_schedule.pull_marker_key(INTEGRATION, "b1"), "t1")
+    mock_redis.eval = AsyncMock(return_value=0)
+    assert await movebank_schedule.release_pull(INTEGRATION, "b1", token="t2") is False
+
+
+@pytest.mark.asyncio
+async def test_pull_marker_calls_raise_on_redis_errors(mock_redis):
+    mock_redis.eval = AsyncMock(side_effect=redis_errors.RedisError("down"))
+    with pytest.raises(redis_errors.RedisError):
+        await movebank_schedule.claim_pull(INTEGRATION, "b1", token="t1", ttl_seconds=660)
+    with pytest.raises(redis_errors.RedisError):
+        await movebank_schedule.release_pull(INTEGRATION, "b1", token="t1")
+
+
+def test_pull_marker_key_is_per_integration_and_bird():
+    assert movebank_schedule.pull_marker_key("i1", "b1") != movebank_schedule.pull_marker_key("i1", "b2")
+    assert movebank_schedule.pull_marker_key("i1", "b1") != movebank_schedule.pull_marker_key("i2", "b1")
+
+
+@pytest.mark.asyncio
+async def test_read_bird_can_raise_on_a_redis_error(mock_redis):
+    # A caller that already has a reading must be able to tell "no entry" from
+    # "could not read".
+    mock_redis.pipe.execute = AsyncMock(side_effect=redis_errors.RedisError("down"))
+    assert await read_bird(INTEGRATION, "b1") == (None, False)
+    with pytest.raises(redis_errors.RedisError):
+        await read_bird(INTEGRATION, "b1", raise_errors=True)

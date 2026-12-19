@@ -40,7 +40,8 @@ from app.services.activity_logger import activity_logger, log_action_activity, L
 from app.services.errors import IntegrationRateLimitError
 from app.services.gundi import send_observations_to_gundi
 from app.services.utils import find_config_for_action
-from app.services.movebank_connections import movebank_slot, NoConnectionSlot, wait_for_movebank_slot
+from app.services.movebank_connections import (
+    finish_before_cancel, movebank_slot, NoConnectionSlot, SlotWaitBudget, wait_for_movebank_slot, within_grace)
 from app.services.state import IntegrationStateManager
 
 
@@ -173,7 +174,8 @@ async def _cancel_fetch(task: "asyncio.Task") -> None:
         logger.warning(f"Backfill fetch raised while being cancelled (ignored): {outcome!r}")
 
 
-def _window_fetch_outran_budget(window_started_at: float, budget_seconds: float, now: float = None) -> bool:
+def _window_fetch_outran_budget(window_started_at: float, budget_seconds: float, now: float = None, *,
+                                slot_wait_seconds: float = 0.0) -> bool:
     """True when fetching the current window has consumed at least
     SLOW_WINDOW_BUDGET_FRACTION of the step budget: the window itself is too
     big (or Movebank too slow) for the budget and should be retried smaller.
@@ -181,8 +183,11 @@ def _window_fetch_outran_budget(window_started_at: float, budget_seconds: float,
     Shared by the pull and backfill loops. Running out of budget on the last
     window of a step is the normal case and must NOT shrink the window, so
     the decision is based on how long THIS window's fetching took, not on
-    whether a fetch happened to be in progress at the deadline."""
-    elapsed = (time.monotonic() if now is None else now) - window_started_at
+    whether a fetch happened to be in progress at the deadline.
+
+    `slot_wait_seconds` is how long the window waited for connection slots:
+    that is not fetching, and busy slots must not shrink a window."""
+    elapsed = (time.monotonic() if now is None else now) - window_started_at - slot_wait_seconds
     return elapsed >= settings.SLOW_WINDOW_BUDGET_FRACTION * budget_seconds
 
 
@@ -587,14 +592,103 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
     # The per-bird schedule says whether this bird is due. A Redis failure reads
     # as "no entry" (due), so the schedule can never skip a pull.
     entry, forced = await movebank_schedule.read_bird(integration_id, ind.id)
+    if not _bird_is_due(entry, forced, action_config):
+        return await _skip_not_due(integration_id, ind.id, log_reference)
+
+    # One pull per bird at a time. A pull can wait for a connection slot, so the
+    # next tick's trigger or a redelivered command can arrive while it is still
+    # running; a second run would read the same cursor and send the same fixes.
+    token = uuid.uuid4().hex
+    claimed = None
+    try:
+        # Claimed inside the try: a cancellation that lands while the marker is
+        # being set must still remove it.
+        claimed = await _mark_pull_in_flight(integration_id, ind.id, token, log_reference)
+        if claimed is False:
+            # The running pull records its own outcome: nothing is recorded here, and
+            # the waiting mark, a queued re-read and the forced flag are left as they are.
+            logger.info(f"Skipping individual {log_reference}: a pull of it is already running.")
+            return {"skipped": "already_running"}
+        if claimed:
+            # Another run may have pulled this bird between the due check above
+            # and the claim. Now that no other run can, read the schedule again:
+            # it says whether the bird is still due, and it is the entry this
+            # run's outcome must be recorded against.
+            # A read that fails keeps the first reading: "could not read" must
+            # not become "no entry", which would reset the bird's back-off.
+            try:
+                entry, forced = await movebank_schedule.read_bird(integration_id, ind.id, raise_errors=True)
+            except Exception as exc:
+                logger.warning(
+                    f"Could not read the pull schedule again for {log_reference}; "
+                    f"keeping the first reading: {exc!r}")
+            if not _bird_is_due(entry, forced, action_config):
+                return await _skip_not_due(integration_id, ind.id, log_reference)
+        return await _pull_due_individual(integration, action_config, entry=entry, forced=forced)
+    finally:
+        # Also when the claim failed or was interrupted (None): Redis may have
+        # stored the marker all the same, and only this run's own is removed.
+        if claimed is not False:
+            await _clear_pull_in_flight(integration_id, ind.id, token, log_reference)
+
+
+def _bird_is_due(entry, forced: bool, action_config: PullEventsForIndividualConfig) -> bool:
+    return entry is None or movebank_schedule.is_due(
+        entry, now=time.time(), number_of_events=action_config.number_of_events_at_trigger,
+        forced=forced, schedule_enabled=settings.PULL_SCHEDULE_ENABLED)
+
+
+async def _skip_not_due(integration_id: str, individual_id: str, log_reference: str) -> dict:
+    logger.info(f"Skipping individual {log_reference}: not due yet.")
+    # Not due means it was served recently: it is not waiting for a pull.
+    await movebank_schedule.clear_waiting(integration_id, individual_id)
+    return {"skipped": "not_due"}
+
+
+# How much longer than the action time limit the marker lives.
+PULL_IN_FLIGHT_TTL_MARGIN_SECONDS = 120
+
+
+def _pull_in_flight_ttl_seconds() -> int:
+    """The marker's lifetime: the action time limit plus a margin (660 s by
+    default), so it normally outlives the run that set it. A run that died
+    without removing it blocks the bird for no more than this."""
+    return settings.MAX_ACTION_EXECUTION_TIME + PULL_IN_FLIGHT_TTL_MARGIN_SECONDS
+
+
+async def _mark_pull_in_flight(
+        integration_id: str, individual_id: str, token: str, log_reference: str) -> Optional[bool]:
+    """Claim the bird for the run identified by `token`. True: this run holds
+    the marker. False: another run holds it. None: Redis could not say, so the
+    pull goes ahead unmarked (the guard must never be why a bird is not pulled)."""
+    try:
+        # Shielded: a cancelled claim finishes before the caller removes the
+        # marker, so the removal cannot reach Redis ahead of the claim.
+        return await finish_before_cancel(movebank_schedule.claim_pull(
+            integration_id, individual_id, token=token, ttl_seconds=_pull_in_flight_ttl_seconds()))
+    except Exception as exc:
+        logger.warning(f"Could not set the pull-in-flight marker for {log_reference}; pulling without it: {exc!r}")
+        return None
+
+
+async def _clear_pull_in_flight(integration_id: str, individual_id: str, token: str, log_reference: str) -> None:
+    """Remove this run's marker, and only this run's. Never raises: a marker
+    that cannot be removed expires on its own, and must not turn a finished
+    pull into a failure."""
+    try:
+        await within_grace(movebank_schedule.release_pull(integration_id, individual_id, token=token))
+    except Exception as exc:
+        logger.warning(
+            f"Could not remove the pull-in-flight marker for {log_reference} "
+            f"(it expires after {_pull_in_flight_ttl_seconds()} s): {exc!r}")
+
+
+async def _pull_due_individual(integration, action_config: PullEventsForIndividualConfig, *, entry, forced):
+    """The pull itself, for a bird that is due and that this run has claimed."""
+    ind = action_config.individual
+    integration_id = str(integration.id)
+    log_reference = f"study:{action_config.study_id},individual:{ind.id},local_identifier:{ind.local_identifier}"
     events_at_trigger = action_config.number_of_events_at_trigger
-    if entry is not None and not movebank_schedule.is_due(
-            entry, now=time.time(), number_of_events=events_at_trigger,
-            forced=forced, schedule_enabled=settings.PULL_SCHEDULE_ENABLED):
-        logger.info(f"Skipping individual {log_reference}: not due yet.")
-        # Not due means it was served recently: it is not waiting for a pull.
-        await movebank_schedule.clear_waiting(integration_id, ind.id)
-        return {"skipped": "not_due"}
 
     recorded = False
 
@@ -644,12 +738,18 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
             return await not_pullable({"skipped": "no_supported_sensors"},
                                       f"no supported sensor types in '{ind.sensor_type_ids}'")
 
+        # One allowance for the whole run: every query of this run (the re-read's
+        # or the pull's) waits for its connection slot out of the same budget, so a
+        # run with many queries cannot hold a request open waiting again and again.
+        slot_budget = SlotWaitBudget(settings.PULL_SLOT_WAIT_SECONDS)
+
         # An operator-queued re-read takes this whole run (a forced bird is always due).
         reread_raw, readable = await _reread_for_pull(integration_id, ind.id, log_reference)
         if reread_raw:
             reread_result = await _run_reread(
                 integration, action_config, reread_raw,
-                sensor_type_ids=sensor_type_ids, finish=finish, log_reference=log_reference)
+                sensor_type_ids=sensor_type_ids, finish=finish, log_reference=log_reference,
+                slot_budget=slot_budget)
             if reread_result is not None:
                 return reread_result
         elif forced and readable:
@@ -808,6 +908,7 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
                 window_reads_gps_margin = False
                 gps_range = (0, 0)  # where the GPS records sit in `events`
                 window_started_at = now = None
+                waited_before_window = slot_budget.spent
                 for sensor_type_id in sensor_type_ids:
                     now = time.monotonic()
                     if window_started_at is None:
@@ -840,8 +941,9 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
                     try:
                         while queries:
                             range_start, range_end = queries.pop(0)
-                            async with movebank_slot(
-                                    auth_config.username, ceiling=settings.MOVEBANK_PULL_MAX_CONNECTIONS):
+                            async with wait_for_movebank_slot(
+                                    auth_config.username, budget=slot_budget,
+                                    ceiling=settings.MOVEBANK_PULL_MAX_CONNECTIONS):
                                 # The client's own event-id filter is off (0): the id rule
                                 # applies only at or before the timestamp cursor.
                                 async for event in mb.get_individual_events_by_time(
@@ -876,7 +978,8 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
                                 count = 0
                                 queries.append((margin_start, end_at))
                     except NoConnectionSlot:
-                        # Budget exhausted (e.g. a backfill is saturating it). Prior
+                        # No slot came free within the run's wait (e.g. a backfill is
+                        # saturating the connection budget). Prior
                         # windows already persisted their cursors, so skip cleanly and
                         # resume from the saved cursor on the next scheduled tick —
                         # rather than raising a noisy action failure. This window's
@@ -905,7 +1008,9 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
                     # Out of time mid-window: nothing from it was sent, so drop the
                     # partial fetch and resume from the saved cursor next tick.
                     if (sensor_event_counts and batch_window_size > min_window
-                            and _window_fetch_outran_budget(window_started_at, 0.5 * settings.MAX_ACTION_EXECUTION_TIME, now=now)):
+                            and _window_fetch_outran_budget(
+                                window_started_at, 0.5 * settings.MAX_ACTION_EXECUTION_TIME, now=now,
+                                slot_wait_seconds=slot_budget.spent - waited_before_window)):
                         # The fetch itself was too slow for the budget: retry a
                         # smaller window next time so a repeat can still make progress.
                         batch_window_size = max(min_window, batch_window_size / 2)
@@ -1110,7 +1215,8 @@ def _reread_json(request: dict) -> str:
 
 
 async def _run_reread(integration, action_config: PullEventsForIndividualConfig, request_raw: str, *,
-                      sensor_type_ids: list, finish, log_reference: str) -> Optional[dict]:
+                      sensor_type_ids: list, finish, log_reference: str,
+                      slot_budget: SlotWaitBudget) -> Optional[dict]:
     """Carry out an operator-queued re-read for one individual: fetch each sensor
     again from `from` up to that sensor's own saved cursor (or now, when it has
     none), with no event-id filter, and send it. A sensor whose cursor is at or
@@ -1275,6 +1381,7 @@ async def _run_reread(integration, action_config: PullEventsForIndividualConfig,
             window_end = min(window_start + window, stop_at)
             events = []
             window_started_at = time.monotonic()
+            waited_before_window = slot_budget.spent
             window_interrupted = False
             try:
                 for sensor_type_id, sensor_stop_at in sensor_stop.items():
@@ -1286,8 +1393,9 @@ async def _run_reread(integration, action_config: PullEventsForIndividualConfig,
                         break
 
                     async def _fetch_sensor(sensor_type_id=sensor_type_id, sensor_stop_at=sensor_stop_at):
-                        async with movebank_slot(
-                                auth_config.username, ceiling=settings.MOVEBANK_PULL_MAX_CONNECTIONS):
+                        async with wait_for_movebank_slot(
+                                auth_config.username, budget=slot_budget,
+                                ceiling=settings.MOVEBANK_PULL_MAX_CONNECTIONS):
                             async for event in mb.get_individual_events_by_time(
                                 study_id=action_config.study_id,
                                 individual_id=ind.id,
@@ -1332,7 +1440,8 @@ async def _run_reread(integration, action_config: PullEventsForIndividualConfig,
                 # budget, the next run must try a smaller one or it would stall
                 # here on every run.
                 if window > min_window and _window_fetch_outran_budget(
-                        window_started_at, 0.5 * settings.MAX_ACTION_EXECUTION_TIME):
+                        window_started_at, 0.5 * settings.MAX_ACTION_EXECUTION_TIME,
+                        slot_wait_seconds=slot_budget.spent - waited_before_window):
                     window = max(min_window, window / 2)
                     reduced_seconds = window.total_seconds()
                     logger.info(

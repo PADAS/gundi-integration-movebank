@@ -15,6 +15,16 @@ This is Gundi's integration for pulling data from Movebank Studies.
   a separate cursor per sensor type (GPS, accessory-measurements), batches requests in
   adaptive time windows, transforms events into observations, and sends them to Gundi.
   State lives in Redis keyed by integration/action/individual.
+  Each Movebank query needs a connection slot. When none is free the pull waits
+  for one, up to `PULL_SLOT_WAIT_SECONDS` in total across the run's queries,
+  and then skips; the bird stays due and is tried again on a later tick.
+  Only one pull per bird runs at a time: a second one that starts while the
+  first is still running skips as `already_running`. The marker behind this
+  belongs to the run that set it and expires two minutes after the action time
+  limit (11 minutes by default). A run that dies without removing its marker
+  therefore delays that bird by about 20 minutes, not 10: the marker outlives
+  the next 10-minute cycle, whose trigger skips as `already_running`, and the
+  bird is pulled on the cycle after.
 - **backfill** (executable) — operator-triggered historical load for a study,
   processed **newest-first**: recent history reaches EarthRanger before older
   data. Works on a fresh integration and on one that already has collection
@@ -101,6 +111,9 @@ another service owns.
   above `MOVEBANK_MAX_CONNECTIONS` is cut down to it.
 - `STUDY_LISTING_SLOT_WAIT_SECONDS` (default 45) — how long a study listing
   waits for a free connection slot before giving up.
+- `PULL_SLOT_WAIT_SECONDS` (default 30) — how long one per-bird pull or re-read
+  run waits, in total across all its queries, for a free connection slot
+  before it skips. 0 skips at once.
 - `ACCESSORY_SETTLING_HOURS` (default 12) — how far back accessory-measurements
   queries re-read, since those records can arrive hours late.
 - `GPS_SETTLING_HOURS` (default 72) — how far back GPS queries re-read, so fixes
