@@ -18,6 +18,9 @@ This is Gundi's integration for pulling data from Movebank Studies.
   Each Movebank query needs a connection slot. When none is free the pull waits
   for one, up to `PULL_SLOT_WAIT_SECONDS` in total across the run's queries,
   and then skips; the bird stays due and is tried again on a later tick.
+  Only one pull per bird runs at a time: a second one that starts while the
+  first is still running skips as `already_running`. The marker behind this
+  expires after 11 minutes, so a run that died cannot block a bird for longer.
 - **backfill** (executable) — operator-triggered historical load for a study,
   processed **newest-first**: recent history reaches EarthRanger before older
   data. Works on a fresh integration and on one that already has collection
