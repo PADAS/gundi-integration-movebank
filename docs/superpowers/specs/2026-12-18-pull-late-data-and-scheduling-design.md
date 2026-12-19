@@ -231,6 +231,20 @@ PR review, fourth round (2026-12-19), both about the GPS settling re-read:
   cap. Counting them shrank the pull window, which was then read as a denser
   tag and cut the margin short of those same fixes.
 
+Third code review (2026-12-19):
+- The rate used to size the GPS margin for a tag that sped up is measured
+  when a window overflows and stored on its own (`dense_events_per_hour`). It
+  is no longer inferred from the window size, which is also reduced when a
+  fetch was merely slow.
+- A re-read request keeps the operator's date in `start`; `from` is progress.
+  Asking again for the same date leaves a running re-read alone.
+- A re-read drops records dated before its window start (the Movebank client
+  reads accessory data from an hour earlier than asked).
+- A Redis error while a re-read saves progress ends the run as in progress
+  without failing the pull.
+- A finished re-read is recorded as due now, so the regular pull runs on the
+  next tick.
+
 Second code review (2026-12-18):
 - The re-read action has a `cancel` option that removes queued requests, and
   it rejects a connection whose scheduled pulling is turned off.

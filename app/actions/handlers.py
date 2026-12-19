@@ -71,8 +71,8 @@ MAX_RECORDS_PER_BACKFILL_STEP = 10000
 
 
 def _events_per_hour_for_window(window: timedelta) -> float:
-    """The event rate a reduced pull window stands for: a window is reduced
-    until it holds about MAX_RECORDS_PER_PULL_WINDOW records."""
+    """The event rate a window reduced for density stands for: such a window is
+    reduced until it holds about MAX_RECORDS_PER_PULL_WINDOW records."""
     return settings.MAX_RECORDS_PER_PULL_WINDOW / max(window.total_seconds() / 3600, 1e-6)
 
 
@@ -682,10 +682,12 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
             # A previous run found the density-based window too dense to send; keep
             # the smaller size it settled on.
             batch_window_size = min(batch_window_size, timedelta(seconds=individual_state.window_seconds))
+        if individual_state.dense_events_per_hour:
             # The lifetime average hides a tag that reports much faster now than
-            # it used to. A reduced window says how dense its data is today, so
-            # the GPS settling margin is sized from the faster of the two rates.
-            events_per_hour = max(events_per_hour, _events_per_hour_for_window(batch_window_size))
+            # it used to. The GPS settling margin is sized from the faster of that
+            # average and the rate measured when a window was too dense to send.
+            # A window reduced only because a fetch was slow does not count.
+            events_per_hour = max(events_per_hour, individual_state.dense_events_per_hour)
         min_window = timedelta(seconds=settings.MIN_BACKFILL_WINDOW_SECONDS)
 
         logger.info(
@@ -881,7 +883,9 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
                               * settings.BACKFILL_WINDOW_SHRINK_SAFETY)
                     batch_window_size = max(min_window, timedelta(seconds=shrunk))
                     individual_state.window_seconds = batch_window_size.total_seconds()
-                    events_per_hour = max(events_per_hour, _events_per_hour_for_window(batch_window_size))
+                    individual_state.dense_events_per_hour = max(
+                        individual_state.dense_events_per_hour or 0.0, _events_per_hour_for_window(batch_window_size))
+                    events_per_hour = max(events_per_hour, individual_state.dense_events_per_hour)
                     await save_cursor_state()
                     logger.info(
                         f"Window for {log_reference} over cap ({forward_count} > "
@@ -990,6 +994,15 @@ async def _settle_reread(integration_id: str, individual_id: str, *, expected: O
         logger.warning(f"Could not clear the re-read state for {log_reference}: {exc!r}")
 
 
+def _is_before(event: dict, moment: datetime) -> bool:
+    """True when the event's timestamp is strictly before `moment` (False when
+    it does not parse)."""
+    try:
+        return _ensure_utc(parse_date(event.get("timestamp"))) < moment
+    except Exception:
+        return False
+
+
 def _reread_request(raw: Optional[str]) -> dict:
     """A stored re-read request as a dict ({} when it is not one)."""
     try:
@@ -1052,7 +1065,7 @@ async def _run_reread(integration, action_config: PullEventsForIndividualConfig,
             f"Nothing to re-read for {log_reference} from {request.get('from')!r}: no sensor's cursor is past "
             "the requested start (or it is not a date); the re-read is dropped and the pull continues.")
         # Dropped only if it is still this request; one queued meanwhile stays.
-        await movebank_schedule.swap_reread(integration_id, ind.id, expected=request_raw, new=None)
+        await _settle_reread(integration_id, ind.id, expected=request_raw, log_reference=log_reference)
         return None
     stop_at = max(sensor_stop.values())
 
@@ -1068,20 +1081,33 @@ async def _run_reread(integration, action_config: PullEventsForIndividualConfig,
     else:
         reduced_seconds = None
     windows_sent = 0
-    replaced = False
+    replaced = False  # also set when progress could not be stored (store_failed)
+    store_failed = False
 
     async def save_progress(new_request: Optional[dict]) -> bool:
         """Store progress (None: the re-read is finished) unless the request is
         no longer the one this run last saw. False when it was replaced."""
-        nonlocal request_raw
+        nonlocal request_raw, store_failed
         new_raw = _reread_json(new_request) if new_request is not None else None
-        if not await movebank_schedule.swap_reread(integration_id, ind.id, expected=request_raw, new=new_raw):
+        try:
+            swapped = await movebank_schedule.swap_reread(
+                integration_id, ind.id, expected=request_raw, new=new_raw)
+        except Exception as exc:
+            # A Redis error must not fail the pull. The run ends as in progress;
+            # the next one starts from the last progress that was stored, so a
+            # window sent just before this may be sent again.
+            logger.warning(f"Could not save re-read progress for {log_reference}: {exc!r}")
+            store_failed = True
+            return False
+        if not swapped:
             return False
         request_raw = new_raw
         return True
 
     def progress_request() -> dict:
         saved = {"from": window_start.isoformat()}
+        if request.get("start"):
+            saved["start"] = request["start"]  # the operator's date; `from` is progress
         if reduced_seconds is not None:
             saved["window_seconds"] = reduced_seconds
         return saved
@@ -1173,6 +1199,11 @@ async def _run_reread(integration, action_config: PullEventsForIndividualConfig,
                         replaced = True
                 break
 
+            # The Movebank client reads accessory data from an hour before the start
+            # it is given. Those records belong to the window before this one (or
+            # lie before the requested start): counting them would keep every
+            # window of a dense tag over the cap however small it gets.
+            events = [event for event in events if not _is_before(event, window_start)]
             observations = [
                 obs for event in events
                 if (obs := build_observation(
@@ -1204,17 +1235,20 @@ async def _run_reread(integration, action_config: PullEventsForIndividualConfig,
                 break
 
     if replaced:
-        # The operator queued another start while this run was working. Their
-        # request and the forced flag are untouched; the next run carries it out.
-        logger.info(
-            f"Re-read request for {log_reference} changed during the run; "
-            f"the new request starts on the next run ({observations_sent} observations sent this run).")
+        if not store_failed:
+            # The operator queued another start (or cancelled) while this run was
+            # working. Their request and the forced flag are untouched.
+            logger.info(
+                f"Re-read request for {log_reference} changed during the run; "
+                f"the next run follows it ({observations_sent} observations sent this run).")
         return await finish({"reread": "in_progress", "observations_sent": observations_sent},
                             movebank_schedule.REREAD, clear_waiting=windows_sent > 0)
     if window_start >= stop_at:
         logger.info(f"Re-read finished for {log_reference}: {observations_sent} observations sent.")
+        # Recorded as due now, not as a successful pull: the regular pull has not
+        # run since the re-read began, so it must not wait out a recheck interval.
         return await finish({"reread": "done", "observations_sent": observations_sent},
-                            movebank_schedule.FETCHED, clear_waiting=True, events_seen=None)
+                            movebank_schedule.REREAD, clear_waiting=True, events_seen=None)
     logger.info(
         f"Re-read of {log_reference} continues next run from {window_start.isoformat()} "
         f"({observations_sent} observations sent this run)."
@@ -1313,11 +1347,14 @@ async def action_reread_individuals(integration, action_config: RereadIndividual
         for _ in range(5):
             existing_raw = await movebank_schedule.read_reread(integration_id, individual_id)
             existing = _reread_request(existing_raw)
-            existing_from = _parse_utc(existing.get("from"))
-            if existing_from is not None and existing_from <= start:
+            # Compared with the date the operator first asked for, not with
+            # `from`, which a running re-read moves forward as it progresses:
+            # asking again for the same date must not start it over.
+            existing_start = _parse_utc(existing.get("start") or existing.get("from"))
+            if existing_start is not None and existing_start <= start:
                 unchanged.append(individual_id)
                 break
-            new_request = {"from": start.isoformat()}
+            new_request = {"from": start.isoformat(), "start": start.isoformat()}
             if existing.get("window_seconds"):
                 # Keep a window size a running re-read already had to reduce for this bird.
                 new_request["window_seconds"] = existing["window_seconds"]

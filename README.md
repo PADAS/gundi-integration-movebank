@@ -43,7 +43,8 @@ This is Gundi's integration for pulling data from Movebank Studies.
   up to that record. For each listed individual it queues a re-read request from
   `start` and forces the individual due; individual IDs not in the study come
   back as `unknown_individual_ids`, and an individual that already has a
-  request from an earlier or equal date keeps it. Nothing is fetched by the
+  request from an earlier or equal date keeps it (running the action again
+  with the same date does not start a re-read over). Nothing is fetched by the
   action itself: the individual's next `pull_events_for_individual` run
   re-reads each sensor from `start` up to that sensor's own cursor (or now, if
   it has none) with no event-id filter, instead of pulling forward; a sensor
@@ -104,7 +105,8 @@ another service owns.
   towards `MAX_RECORDS_PER_PULL_WINDOW` and never shrink the pull window.
 - `SETTLING_MAX_EVENTS` (default 5000) — caps the GPS re-read for dense tags:
   the margin shrinks to the time this many events span at the tag's rate (the
-  faster of its lifetime average and the rate its reduced pull window implies).
+  faster of its lifetime average and the rate measured when one of its pull
+  windows held too many records to send).
 - `PULL_RECHECK_INTERVAL_SECONDS` (default 3600) — how long after a pull that
   found data a bird is checked again. Each consecutive empty pull doubles the
   wait, up to `PULL_SAFETY_INTERVAL_SECONDS`. A change in Movebank's event

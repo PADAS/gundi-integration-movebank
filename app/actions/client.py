@@ -165,6 +165,11 @@ class IndividualState(pydantic.BaseModel):
     # Steady-state fetch window (seconds) after an overflow shrank it. Kept so the
     # next run starts at the size that fit instead of re-fetching an over-cap window.
     window_seconds: Optional[float] = None
+    # Events per hour measured when a window held too many records to send, the
+    # highest seen. Sizes the GPS settling margin for a tag that reports faster
+    # now than its lifetime average. Kept apart from window_seconds, which is
+    # also reduced when a fetch was merely slow and says nothing about density.
+    dense_events_per_hour: Optional[float] = None
     # Start of the first window not yet scanned when a run ran out of time inside
     # a stretch with no events. The next run resumes here instead of rescanning
     # that stretch from the sensor cursors; cleared once events are found or the
