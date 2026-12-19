@@ -1192,21 +1192,36 @@ async def _run_reread(integration, action_config: PullEventsForIndividualConfig,
     async def seed_missing_cursors() -> None:
         """A sensor with no cursor was re-read up to a fixed moment, possibly days
         ago. Left without a cursor, the pull would start from its lookback before
-        now and skip everything in between, so its cursor is set to that moment.
+        now and skip everything in between, so the sensor gets a cursor.
+
+        The cursor is set one settling margin before that moment (not earlier
+        than the re-read's start), with no event id: records with timestamps
+        before the stop can still reach Movebank after the re-read looked, and a
+        cursor at the stop itself would leave them behind for good. The pull
+        sends that stretch again; Gundi drops the duplicates.
+
         Called before the request is deleted: if this write fails the request is
-        still there and the next run does it again."""
+        still there and the next run does it again. The state is read again here
+        and only missing cursors are filled in, so what a backfill wrote during
+        this run is kept."""
         if not fixed_stops:
             return
-        state = cursor_state
+        floor = _parse_utc(request.get("start")) or first_window_start
+        saved = await state_manager.get_state(integration_id, CURSOR_STATE_ACTION_ID, source_id=ind.id)
+        try:
+            state = IndividualState.parse_obj(saved) if saved else None
+        except pydantic.ValidationError:
+            state = None
         if state is None:
             state = IndividualState(
                 individual_id=ind.id, study_id=action_config.study_id, local_identifier=ind.local_identifier)
-            # The pull now owns everything from the operator's start (just sent);
+            # The pull now owns everything from the re-read's start (just sent);
             # a later backfill needs this floor to know what is left to fill.
-            state.coverage_start = _parse_utc(request.get("start")) or first_window_start
+            state.coverage_start = floor
         for stid, stop in fixed_stops.items():
             if state.get_sensor_state(int(stid)).latest_timestamp is None:
-                state.update_sensor_state(int(stid), datetime.fromisoformat(stop), 0)
+                seed = datetime.fromisoformat(stop) - timedelta(hours=settings.GPS_SETTLING_HOURS)
+                state.update_sensor_state(int(stid), max(seed, floor), 0)
         await state_manager.set_state(
             integration_id, CURSOR_STATE_ACTION_ID, json.loads(state.json()), source_id=ind.id)
 

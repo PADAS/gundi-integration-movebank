@@ -50,7 +50,9 @@ This is Gundi's integration for pulling data from Movebank Studies.
   with the same date does not start a re-read over). Nothing is fetched by the
   action itself: the individual's next `pull_events_for_individual` run
   re-reads each sensor from `start` up to that sensor's own cursor (or, if
-  it has none, the time the re-read first ran, kept in the request) with no event-id filter, instead of pulling forward; a sensor
+  it has none, the time the re-read first ran, kept in the request; when the
+  re-read finishes, that sensor gets a pull cursor 72 hours before that time,
+  so the pull carries on from there) with no event-id filter, instead of pulling forward; a sensor
   whose cursor is at or before `start` is skipped, and a request with nothing
   to read is dropped with a warning. Progress is saved after every window, so
   a re-read too big for one run continues on the following runs; the pull

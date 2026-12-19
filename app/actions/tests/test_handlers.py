@@ -4679,10 +4679,11 @@ async def test_reread_without_a_cursor_reads_up_to_now(
     assert result == {"reread": "done", "observations_sent": 0}
     assert len(calls) == 1
     assert calls[0]["timestamp_end"] >= before
-    # The pull that follows carries on from where the re-read stopped, not from
-    # its lookback before now.
+    # The pull that follows carries on from the re-read, not from its lookback
+    # before now: one settling margin before the stop, but not before the start.
     state = IndividualState.parse_obj(mock_state_store[(str(integration.id), "pull_events_for_individual", "111")])
-    assert state.get_sensor_state(653).latest_timestamp == calls[0]["timestamp_end"]
+    assert state.get_sensor_state(653).latest_timestamp == calls[0]["timestamp_start"]
+    assert state.get_sensor_state(653).highest_event_id == 0
 
 
 # ------------------------------------------------- final-review fixes (A1-A4, B3, C1, C2, C4)
@@ -5680,10 +5681,12 @@ async def test_reread_of_a_sensor_without_a_cursor_keeps_its_first_stop_across_r
         assert mock_state_store[key]["stops"] == stops
     assert result["reread"] == "done"
     assert max(c["timestamp_end"] for c in calls) == first_stop
-    # The pull carries on from the stop, and a later backfill can tell what the
-    # pull owns: the floor is where the re-read started.
+    # The pull carries on one settling margin before the stop (records from just
+    # before it can still reach Movebank later), and a later backfill can tell
+    # what the pull owns: the floor is where the re-read started.
     state = IndividualState.parse_obj(mock_state_store[(str(integration.id), "pull_events_for_individual", "111")])
-    assert state.get_sensor_state(653).latest_timestamp == first_stop
+    assert state.get_sensor_state(653).latest_timestamp == first_stop - timedelta(hours=72)
+    assert state.get_sensor_state(653).highest_event_id == 0
     assert state.coverage_start == reread_from
 
 
@@ -5805,3 +5808,29 @@ async def test_a_resumed_scan_does_not_measure_the_margin_rate(
 
     assert result["observations_sent"] == 20
     assert IndividualState.parse_obj(mock_state_store[key]).dense_events_per_hour is None
+
+
+@pytest.mark.asyncio
+async def test_pull_after_a_cursorless_reread_fetches_fixes_uploaded_after_it(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    # The re-read finishes; then the tag uploads fixes recorded before the
+    # re-read's stop. The pull that follows must still send them.
+    key = (str(integration.id), "reread_request", "111")
+    reread_from = (datetime.now(tz=timezone.utc) - timedelta(days=2)).replace(microsecond=0)
+    mock_state_store[key] = {"from": reread_from.isoformat(), "start": reread_from.isoformat()}
+    records = [_gps_event(300, _fmt(reread_from + timedelta(hours=1)))]
+    gen, _ = _movebank_records(records)
+    mock_movebank_client.get_individual_events_by_time = gen
+    send = mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    first = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+    assert first == {"reread": "done", "observations_sent": 1}
+
+    late = datetime.now(tz=timezone.utc).replace(microsecond=0) - timedelta(hours=2)
+    records.append(_gps_event(301, _fmt(late)))
+    send.reset_mock()
+    await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    sent = [obs for call in send.await_args_list for obs in call.kwargs["observations"]]
+    assert len(sent) == 2  # the late fix, and the re-sent one Gundi drops

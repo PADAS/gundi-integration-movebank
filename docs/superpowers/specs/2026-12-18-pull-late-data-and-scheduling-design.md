@@ -285,8 +285,13 @@ Second code review (2026-12-18):
 - A changed event count does not bring a bird back before the recheck interval
   once two pulls in a row have found nothing. One empty pull is not enough: a
   pull that fetched data stores the count listed before it ran.
-- A re-read that finishes for a sensor with no cursor sets that sensor's pull
-  cursor to where the re-read stopped.
+- A re-read that finishes for a sensor with no cursor gives that sensor a pull
+  cursor one settling margin (`GPS_SETTLING_HOURS`) before where the re-read
+  stopped, not earlier than the re-read's start, with no event id. Records
+  from before the stop can still reach Movebank afterwards; the pull sends
+  that stretch again and Gundi drops the duplicates. The cursor is written
+  before the request is deleted. For a bird with no saved state the coverage
+  floor is the re-read's start.
 
 **Must verify before building (V2):** Movebank's per-individual
 `number_of_events` moves promptly when events arrive. The code comments say
