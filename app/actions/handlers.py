@@ -41,7 +41,7 @@ from app.services.errors import IntegrationRateLimitError
 from app.services.gundi import send_observations_to_gundi
 from app.services.utils import find_config_for_action
 from app.services.movebank_connections import (
-    movebank_slot, NoConnectionSlot, SlotWaitBudget, wait_for_movebank_slot)
+    finish_before_cancel, movebank_slot, NoConnectionSlot, SlotWaitBudget, wait_for_movebank_slot)
 from app.services.state import IntegrationStateManager
 
 
@@ -651,8 +651,10 @@ async def _mark_pull_in_flight(
     the marker. False: another run holds it. None: Redis could not say, so the
     pull goes ahead unmarked (the guard must never be why a bird is not pulled)."""
     try:
-        return await movebank_schedule.claim_pull(
-            integration_id, individual_id, token=token, ttl_seconds=_pull_in_flight_ttl_seconds())
+        # Shielded: a cancelled claim finishes before the caller removes the
+        # marker, so the removal cannot reach Redis ahead of the claim.
+        return await finish_before_cancel(movebank_schedule.claim_pull(
+            integration_id, individual_id, token=token, ttl_seconds=_pull_in_flight_ttl_seconds()))
     except Exception as exc:
         logger.warning(f"Could not set the pull-in-flight marker for {log_reference}; pulling without it: {exc!r}")
         return None

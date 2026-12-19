@@ -93,15 +93,14 @@ async def test_wait_for_slot_retries_until_acquired(mock_redis, mocker):
 
 
 @pytest.mark.asyncio
-async def test_wait_for_slot_gives_up_after_deadline(mock_redis, mocker):
+async def test_wait_for_slot_gives_up_after_deadline(mock_redis, mocker, clock):
     mock_redis.eval = AsyncMock(return_value=0)
-    mocker.patch("app.services.movebank_connections.asyncio.sleep", AsyncMock())
-    clock = iter([0.0, 10.0, 50.0, 100.0, 200.0])
-    mocker.patch("app.services.movebank_connections.time.monotonic", side_effect=lambda: next(clock))
+    mocker.patch("app.services.movebank_connections.asyncio.sleep", clock.sleeper(20))
     with pytest.raises(NoConnectionSlot):
         async with wait_for_movebank_slot("u", wait_seconds=45):
             pass
     assert mock_redis.zrem.await_count == 0
+    assert mock_redis.eval.await_count == 4  # at 0, 20 and 40 s, and a last try at 45 s
 
 
 @pytest.mark.asyncio
@@ -250,22 +249,71 @@ async def test_slot_releases_a_slot_it_may_hold_when_acquiring_is_interrupted(mo
     mock_redis.zrem.assert_awaited_once_with(connection_key("u"), token)
 
 
-@pytest.mark.asyncio
-async def test_wait_releases_when_cancelled_during_a_real_acquire(mock_redis):
-    # A real task cancelled while the acquire call is in flight.
-    entered = asyncio.Event()
-
-    async def _slow_eval(*_args):
-        entered.set()
-        await asyncio.sleep(3600)
-    mock_redis.eval = AsyncMock(side_effect=_slow_eval)
-
-    async def _use_slot():
-        async with wait_for_movebank_slot("u", budget=SlotWaitBudget(30)):
-            pass
-    task = asyncio.ensure_future(_use_slot())
+async def _cancel_once_entered(coroutine, entered):
+    task = asyncio.ensure_future(coroutine)
     await entered.wait()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("helper", ["wait", "plain"])
+async def test_cancelled_acquire_finishes_before_its_slot_is_given_back(mock_redis, helper):
+    # The release goes out on another connection, so it must not be sent until
+    # the interrupted acquire has finished: sent earlier, it could reach Redis
+    # first, remove nothing, and leave the slot taken with no owner.
+    entered, order = asyncio.Event(), []
+
+    async def _slow_eval(*_args):
+        entered.set()
+        await asyncio.sleep(0.05)
+        order.append("acquired")
+        return 1
+
+    async def _zrem(*_args):
+        order.append("released")
+    mock_redis.eval = AsyncMock(side_effect=_slow_eval)
+    mock_redis.zrem = AsyncMock(side_effect=_zrem)
+
+    async def _use_slot():
+        slot = (wait_for_movebank_slot("u", budget=SlotWaitBudget(30)) if helper == "wait"
+                else movebank_slot("u"))
+        async with slot:
+            pass
+    await _cancel_once_entered(_use_slot(), entered)
+    assert order == ["acquired", "released"]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_acquire_that_hangs_is_abandoned_after_a_grace_period(mock_redis, mocker):
+    mocker.patch("app.services.movebank_connections.CANCEL_GRACE_SECONDS", 0.05)
+    entered, cancelled = asyncio.Event(), []
+
+    async def _hung_eval(*_args):
+        entered.set()
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+    mock_redis.eval = AsyncMock(side_effect=_hung_eval)
+
+    async def _use_slot():
+        async with wait_for_movebank_slot("u", budget=SlotWaitBudget(30)):
+            pass
+    await _cancel_once_entered(_use_slot(), entered)
+    assert cancelled == [True]
     assert mock_redis.zrem.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_finish_before_cancel_passes_results_and_errors_through():
+    async def _value():
+        return 7
+
+    async def _boom():
+        raise ConnectionError("down")
+    assert await movebank_connections.finish_before_cancel(_value()) == 7
+    with pytest.raises(ConnectionError):
+        await movebank_connections.finish_before_cancel(_boom())

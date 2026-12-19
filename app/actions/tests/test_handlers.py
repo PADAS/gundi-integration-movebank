@@ -6120,6 +6120,44 @@ async def test_marker_set_by_an_interrupted_claim_is_removed(
 
 
 @pytest.mark.asyncio
+async def test_cancelled_claim_finishes_before_its_marker_is_removed(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    # A real task cancelled while the claim is in flight. The removal must wait
+    # for the claim: sent first, it would remove nothing and the marker the
+    # claim then stores would have no owner.
+    from app.services import movebank_connections
+    mocker.patch("app.actions.handlers.finish_before_cancel", movebank_connections.finish_before_cancel)
+    entered = asyncio.Event()
+
+    async def _slow_claim(integration_id, individual_id, *, token, ttl_seconds):
+        def _store():
+            mock_schedule.markers[(integration_id, individual_id)] = token
+        entered.set()
+        try:
+            await asyncio.sleep(0.05)
+        except asyncio.CancelledError:
+            # Redis runs a command it has received even if the client stopped
+            # waiting for the reply.
+            asyncio.get_running_loop().call_later(0.05, _store)
+            raise
+        _store()
+        return True
+    mock_schedule.claim_pull.side_effect = _slow_claim
+
+    task = asyncio.ensure_future(
+        action_pull_events_for_individual(integration=integration, action_config=_sub_action_config()))
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    await asyncio.sleep(0.1)  # time for an abandoned claim to land
+    assert mock_schedule.release_pull.await_count == 1
+    assert _marker_key(integration) not in mock_schedule.markers
+
+
+@pytest.mark.asyncio
 async def test_a_run_never_removes_another_runs_marker(
         mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
 ):

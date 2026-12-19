@@ -48,6 +48,35 @@ def _client() -> redis.Redis:
     return _shared_client
 
 
+# How long a cancelled caller waits for a Redis command it has already sent.
+CANCEL_GRACE_SECONDS = 5.0
+
+
+async def finish_before_cancel(awaitable):
+    """Await `awaitable`, and if the caller is cancelled meanwhile, let it
+    finish before the cancellation goes on (for at most CANCEL_GRACE_SECONDS,
+    after which it is cancelled too).
+
+    For a Redis command whose effect the caller must undo when cancelled, such
+    as taking a slot. The undo goes out on another connection, so sent while
+    the command is still in flight it could reach Redis first, undo nothing,
+    and leave the command's effect behind with no owner."""
+    task = asyncio.ensure_future(awaitable)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        if not task.done():
+            try:
+                await asyncio.wait({task}, timeout=CANCEL_GRACE_SECONDS)
+            except asyncio.CancelledError:
+                pass  # cancelled again: stop waiting
+            if not task.done():
+                task.cancel()
+        if task.done() and not task.cancelled():
+            task.exception()  # mark it retrieved; the cancellation is what is raised
+        raise
+
+
 async def _release(client, key: str, token: str) -> None:
     # Best-effort release: a failed zrem must not turn an otherwise-successful
     # Movebank call into an action failure (spurious retry). The slot is
@@ -62,12 +91,14 @@ async def _release(client, key: str, token: str) -> None:
 async def _try_acquire(client, key: str, token: str, ttl_seconds: int, ceiling: int) -> bool:
     now = time.time()
     try:
-        acquired = await client.eval(_ACQUIRE_LUA, 1, key, now, now + ttl_seconds, ceiling, token)
+        acquired = await finish_before_cancel(
+            client.eval(_ACQUIRE_LUA, 1, key, now, now + ttl_seconds, ceiling, token))
     except BaseException:
         # A cancellation or a lost reply can arrive after Redis has added the
         # slot. The caller will never know it holds one, so give it back now
         # instead of leaving it taken until it expires. Removing a slot that
-        # was never added does nothing.
+        # was never added does nothing. A cancelled acquire has finished by
+        # now, so the removal cannot overtake it.
         await _release(client, key, token)
         raise
     return bool(acquired)

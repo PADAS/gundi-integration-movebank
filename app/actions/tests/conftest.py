@@ -27,6 +27,17 @@ def mock_connection_slot(mocker):
 
 
 @pytest.fixture(autouse=True)
+def plain_marker_claim(mocker):
+    """Await the pull marker's claim directly. The real finish_before_cancel
+    runs it as a task, which makes the event loop read time.monotonic; many
+    handler tests replace that clock with a fixed list of readings. The test
+    of a cancelled claim puts the real one back."""
+    async def _plain(awaitable):
+        return await awaitable
+    return mocker.patch("app.actions.handlers.finish_before_cancel", side_effect=_plain)
+
+
+@pytest.fixture(autouse=True)
 def mock_step_claim_and_delay(mocker, request):
     """Every delivery wins its step lease, and re-trigger waits are instant,
     unless a test re-patches these to exercise them. The queue's own tests
