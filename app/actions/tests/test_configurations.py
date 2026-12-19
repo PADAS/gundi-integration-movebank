@@ -216,3 +216,63 @@ def test_subject_type_defaults_to_unassigned(configured, expected):
 
     assert PullObservationsConfig(study_id="12345", **extra).subject_type == expected
     assert PullEventsForIndividualConfig(study_id="12345", individual=INDIVIDUAL, **extra).subject_type == expected
+
+
+def test_reread_config_requires_1_to_50_individuals():
+    from app.actions.configurations import RereadIndividualsConfig
+    with pytest.raises(ValidationError):
+        RereadIndividualsConfig(study_id="12345", individual_ids=[], start="2026-12-01")
+    with pytest.raises(ValidationError):
+        RereadIndividualsConfig(
+            study_id="12345", individual_ids=[str(i) for i in range(51)], start="2026-12-01")
+    config = RereadIndividualsConfig(
+        study_id="12345", individual_ids=[str(i) for i in range(50)], start="2026-12-01")
+    assert len(config.individual_ids) == 50
+
+
+def test_reread_config_is_executable_not_scheduled():
+    from app.actions.configurations import RereadIndividualsConfig
+    from app.actions.core import ExecutableActionMixin
+    assert issubclass(RereadIndividualsConfig, ExecutableActionMixin)
+    assert not issubclass(RereadIndividualsConfig, PullActionConfiguration)
+
+
+def test_reread_config_ui_schema_has_study_and_individual_pickers():
+    from app.actions.configurations import RereadIndividualsConfig
+    schema = RereadIndividualsConfig.ui_schema()
+    assert schema["study_id"]["gundi:reference"]["action"] == "list_studies"
+    individuals = schema["individual_ids"]["items"]["gundi:reference"]
+    assert individuals["action"] == "list_individuals"
+    assert individuals["params"] == {"study_id": {"$data": "../study_id"}}
+
+
+def test_reread_config_rejects_a_start_that_is_not_a_date():
+    import pydantic
+    from app.actions.configurations import RereadIndividualsConfig
+    with pytest.raises(pydantic.ValidationError, match="start must be a date"):
+        RereadIndividualsConfig(study_id="12345", individual_ids=["1"], start="next tuesday-ish")
+    assert RereadIndividualsConfig(study_id="12345", individual_ids=["1"], start="2026-12-01").start == "2026-12-01"
+
+
+def test_reread_config_needs_a_start_unless_cancelling():
+    from app.actions.configurations import RereadIndividualsConfig
+    with pytest.raises(ValueError, match="start is required unless cancel is set"):
+        RereadIndividualsConfig(study_id="12345", individual_ids=["1"])
+    config = RereadIndividualsConfig(study_id="12345", individual_ids=["1"], cancel=True)
+    assert config.cancel is True and config.start is None
+    assert RereadIndividualsConfig(study_id="12345", individual_ids=["1"], start="2026-12-01").cancel is False
+
+
+@pytest.mark.parametrize("start", ["", "not a date", None])
+def test_reread_config_ignores_the_start_when_cancelling(start):
+    from app.actions.configurations import RereadIndividualsConfig
+    config = RereadIndividualsConfig(study_id="12345", individual_ids=["1"], start=start, cancel=True)
+    assert config.cancel is True and config.start is None
+
+
+def test_reread_config_still_rejects_a_bad_start_when_not_cancelling():
+    from app.actions.configurations import RereadIndividualsConfig
+    with pytest.raises(ValueError, match="start must be a date"):
+        RereadIndividualsConfig(study_id="12345", individual_ids=["1"], start="not a date")
+    with pytest.raises(ValueError, match="start is required unless cancel is set"):
+        RereadIndividualsConfig(study_id="12345", individual_ids=["1"], start="")

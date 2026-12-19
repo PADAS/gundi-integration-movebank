@@ -7,7 +7,10 @@ This is Gundi's integration for pulling data from Movebank Studies.
 - **pull_observations** (scheduled, every 10 min) — lists the configured study's
   individuals and triggers one `pull_events_for_individual` sub-action per individual.
   `maximum_lookback_hours` (default 24) controls how far back a new individual's
-  first fetch reaches — override it on a manual run to backfill history.
+  first fetch reaches. A manual run obeys the per-bird schedule like a scheduled
+  one: a bird that is not due is skipped (counted under `not_due`), so a larger
+  lookback on a manual run only reaches birds that are due and have no saved
+  state. To load older data use the backfill or re-read action.
 - **pull_events_for_individual** (internal) — fetches events for one individual with
   a separate cursor per sensor type (GPS, accessory-measurements), batches requests in
   adaptive time windows, transforms events into observations, and sends them to Gundi.
@@ -30,6 +33,35 @@ This is Gundi's integration for pulling data from Movebank Studies.
   Movebank connection semaphore, sends to Gundi, and on completion hands the
   full `(timestamp, event_id)` cursor to `pull_events_for_individual` so
   steady-state collection continues without a gap or duplicates.
+- **reread_individuals** (executable) — operator action to refill gaps that
+  neither the regular pull (which moves forward from its cursor) nor the
+  backfill (which only fills history before the pull's first coverage) can
+  reach. Config: `study_id`, `individual_ids` (1 to 50) and `start` (a past
+  date, UTC). `study_id` must be the study this connection's Pull Observations
+  action pulls, since that pull carries out the re-read; another study is
+  rejected, and so is a connection whose scheduled pulling is turned off. Set
+  `cancel` to remove the listed individuals' queued re-reads instead (no
+  `start` needed): a running re-read stops after the window it is sending and
+  the individual returns to its regular pull. A `start` before an individual's first Movebank record is moved
+  up to that record. For each listed individual it queues a re-read request from
+  `start` and forces the individual due; individual IDs not in the study come
+  back as `unknown_individual_ids`, and an individual that already has a
+  request from an earlier or equal date keeps it (running the action again
+  with the same date does not start a re-read over). Nothing is fetched by the
+  action itself: the individual's next `pull_events_for_individual` run
+  re-reads each sensor from `start` up to that sensor's own cursor (or, if
+  it has none, the time the re-read first ran, kept in the request; when the
+  re-read finishes, that sensor gets a pull cursor 72 hours before that time,
+  so the pull carries on from there) with no event-id filter, instead of pulling forward; a sensor
+  whose cursor is at or before `start` is skipped, and a request with nothing
+  to read is dropped with a warning. Progress is saved after every window, so
+  a re-read too big for one run continues on the following runs; the pull
+  cursors are never changed, and normal pulling resumes once the re-read is
+  done. While a re-read is in progress the individual is not pulled forward,
+  so its live data pauses until the re-read finishes. An individual that
+  cannot be pulled (no start timestamp or no supported sensor) has its
+  request dropped with a warning. Records already delivered in the range are
+  sent again on purpose; Gundi is expected to drop them as duplicates.
 - **list_studies** and **list_individuals** (reference, called by the portal) —
   feed the searchable pickers on the Study ID and Individual IDs form fields,
   so an operator can search by name instead of typing IDs. `list_studies`
@@ -50,7 +82,7 @@ defines. It never removes the others.
 | Action | Owner | Notes |
 |---|---|---|
 | `auth` | this runner (registers it) | Also read by `gundi-movebank-dispatcher` for its Movebank credentials, through `gundi-core`'s `MBAuthActionConfig` (`username`, `password`). Renaming or adding a required field here breaks the dispatcher. |
-| `pull_observations`, `backfill`, `list_studies`, `list_individuals` | this runner | |
+| `pull_observations`, `backfill`, `reread_individuals`, `list_studies`, `list_individuals` | this runner | |
 | `push_observations` | `gundi-movebank-dispatcher` | The dispatcher refuses to send without this configuration. |
 | `permissions` | `cdip` (portal backend) | Builds the permissions file sent to Movebank. |
 | `pull_positions`, `fetch_study_individuals` | none found (stage only) | No service code reads them as of 2026-11-24. Left in place. |
@@ -64,8 +96,42 @@ another service owns.
 
 - `MOVEBANK_MAX_CONNECTIONS` (default 25) — shared per-username Movebank
   connection ceiling (Movebank allows ~31).
+- `MOVEBANK_PULL_MAX_CONNECTIONS` (default 20) — lower ceiling for per-bird
+  pulls, leaving headroom below the shared ceiling for study listings. A value
+  above `MOVEBANK_MAX_CONNECTIONS` is cut down to it.
+- `STUDY_LISTING_SLOT_WAIT_SECONDS` (default 45) — how long a study listing
+  waits for a free connection slot before giving up.
 - `ACCESSORY_SETTLING_HOURS` (default 12) — how far back accessory-measurements
   queries re-read, since those records can arrive hours late.
+- `GPS_SETTLING_HOURS` (default 72) — how far back GPS queries re-read, so fixes
+  that reach Movebank late with earlier timestamps are not skipped. The margin
+  is read with the first GPS query of a run, and a later window that returned
+  GPS records is read again from the margin before it is sent. Late fixes
+  found there do not count towards `MAX_RECORDS_PER_PULL_WINDOW`, never shrink
+  the pull window, and are sent even when the window itself is discarded for
+  being too dense.
+- `SETTLING_MAX_EVENTS` (default 5000) — caps the GPS re-read for dense tags:
+  the margin shrinks to the time this many events span at the tag's rate: the
+  highest GPS rate measured from its pull windows within the last
+  `GPS_SETTLING_HOURS`, or, until one has been measured, its lifetime average
+  over all sensor types.
+- `PULL_RECHECK_INTERVAL_SECONDS` (default 3600) — how long after a pull that
+  found data a bird is checked again. Each consecutive empty pull doubles the
+  wait, up to `PULL_SAFETY_INTERVAL_SECONDS`. A change in Movebank's event
+  count for a bird brings it back sooner, but never sooner than this interval
+  once two pulls in a row have found nothing (the count can change for sensor types this
+  integration does not read).
+- `PULL_SAFETY_INTERVAL_SECONDS` (default 21600) — longest wait between checks
+  of one bird (default sequence 1 h, 2 h, 4 h, 6 h). Set equal to
+  `PULL_RECHECK_INTERVAL_SECONDS` for a flat check.
+- `PULL_SCHEDULE_ENABLED` (default `true`) — set `false` to try every bird on
+  every tick, as before the schedule existed. Turning it off does not shorten
+  back-offs already scheduled: a bird keeps its stored next-due time, up to
+  `PULL_SAFETY_INTERVAL_SECONDS` away.
+- `OVERDUE_WARNING_HOURS` (default 3) — log a warning for a bird that has been
+  waiting for a pull longer than this. On first deploy expect overdue warnings
+  from this hour on until the fleet settles into its schedule; raise it for the
+  first day if they are noise.
 - `BACKFILL_MAX_CONCURRENCY` (default 8) — individuals in flight per backfill job.
 - `REFERENCE_CACHE_TTL_SECONDS` (default 600) — how long the study and
   individual lists behind the pickers are cached. The portal queries on every

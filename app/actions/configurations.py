@@ -105,8 +105,30 @@ class PullEventsForIndividualConfig(InternalActionConfiguration):
     individual: Individual
     maximum_lookback_hours: int = 24
     subject_type: str = DEFAULT_SUBJECT_TYPE
+    # The individual's Movebank event count when the study-level pull triggered
+    # this run; a change lets the bird be pulled before its next due time.
+    number_of_events_at_trigger: Optional[int] = None
 
     _subject_type = validator("subject_type", pre=True, allow_reuse=True)(_blank_subject_type_is_the_default)
+
+
+def _with_study_and_individual_pickers(base: dict) -> dict:
+    """Study and individuals are searchable pickers. The individuals
+    lookup is scoped to the study chosen above it: '../study_id' climbs
+    from the individual_ids array to the root config, and the portal
+    holds the fetch until a study is set."""
+    base["study_id"] = {**base.get("study_id", {}), "gundi:reference": _study_reference()}
+    individual_ids = base.get("individual_ids", {})
+    base["individual_ids"] = {**individual_ids, "items": {
+        **individual_ids.get("items", {}),
+        "gundi:reference": _reference(
+            "list_individuals",
+            params={"study_id": {"$data": "../study_id"}},
+            search=_SEARCH,
+            resolve=_RESOLVE,
+        ),
+    }}
+    return base
 
 
 # Executable, NOT scheduled — must not subclass PullActionConfiguration
@@ -158,23 +180,7 @@ class BackfillConfig(GenericActionConfiguration, ExecutableActionMixin):
 
     @classmethod
     def ui_schema(cls, *args, **kwargs):
-        """Study and individuals are searchable pickers. The individuals
-        lookup is scoped to the study chosen above it: '../study_id' climbs
-        from the individual_ids array to the root config, and the portal
-        holds the fetch until a study is set."""
-        base = super().ui_schema(*args, **kwargs)
-        base["study_id"] = {**base.get("study_id", {}), "gundi:reference": _study_reference()}
-        individual_ids = base.get("individual_ids", {})
-        base["individual_ids"] = {**individual_ids, "items": {
-            **individual_ids.get("items", {}),
-            "gundi:reference": _reference(
-                "list_individuals",
-                params={"study_id": {"$data": "../study_id"}},
-                search=_SEARCH,
-                resolve=_RESOLVE,
-            ),
-        }}
-        return base
+        return _with_study_and_individual_pickers(super().ui_schema(*args, **kwargs))
 
     @validator("individual_ids")
     def _canonical_individual_ids(cls, value):
@@ -204,6 +210,58 @@ class BackfillConfig(GenericActionConfiguration, ExecutableActionMixin):
             parse_date(value)
         except (ValueError, OverflowError, TypeError):
             raise ValueError("start must be a date (e.g. 2024-01-01) or 'all'")
+        return value
+
+
+# Executable, NOT scheduled — must not subclass PullActionConfiguration.
+class RereadIndividualsConfig(GenericActionConfiguration, ExecutableActionMixin):
+    """Re-read Movebank data from a date for listed individuals, on their next pull."""
+    study_id: str = Field(..., title="Movebank Study ID")
+    individual_ids: List[str] = Field(
+        ...,
+        title="Individual IDs",
+        description="The individuals to re-read (1 to 50).",
+        min_items=1,
+        max_items=50,
+    )
+    # Declared before `start` so the start validator can see it.
+    cancel: bool = Field(
+        False,
+        title="Cancel queued re-reads",
+        description="Remove the queued re-read for the listed individuals instead of queuing one. "
+                    "A re-read pauses an individual's regular pull until it finishes; cancelling "
+                    "returns it to its regular pull. The start date is ignored.",
+    )
+    start: Optional[str] = Field(
+        None,
+        title="Start date",
+        description="Re-read each individual's data from this date (e.g. 2026-12-01, UTC) up to "
+                    "where its regular pull has reached. Records already delivered are sent again. "
+                    "Required unless cancelling.",
+    )
+    ui_global_options = GlobalUISchemaOptions(order=["study_id", "individual_ids", "start", "cancel"])
+
+    @classmethod
+    def ui_schema(cls, *args, **kwargs):
+        return _with_study_and_individual_pickers(super().ui_schema(*args, **kwargs))
+
+    @root_validator(skip_on_failure=True)
+    def _start_is_required_unless_cancelling(cls, values):
+        if not values.get("cancel") and not values.get("start"):
+            raise ValueError("start is required unless cancel is set")
+        return values
+
+    @validator("start", pre=True)
+    def _start_is_a_date(cls, value, values):
+        # Only the format is checked here; "in the past" is checked when the action runs.
+        if values.get("cancel"):
+            return None  # ignored when cancelling, whatever was typed
+        if value is None or value == "":
+            return None
+        try:
+            parse_date(value)
+        except (ValueError, OverflowError, TypeError):
+            raise ValueError("start must be a date or date and time, e.g. 2026-12-01 or 2026-12-01T06:00Z")
         return value
 
 

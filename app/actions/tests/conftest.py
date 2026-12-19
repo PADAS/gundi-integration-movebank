@@ -1,3 +1,4 @@
+import json
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -18,9 +19,10 @@ def mock_connection_slot(mocker):
     """Stub the Redis-backed connection semaphore so handler tests don't need a
     live Redis. Tests that care about slot acquisition re-patch it explicitly."""
     @asynccontextmanager
-    async def _noop_slot(username, *, ttl_seconds=600):
+    async def _noop_slot(username, **kwargs):
         yield
 
+    mocker.patch("app.actions.handlers.wait_for_movebank_slot", side_effect=_noop_slot)
     return mocker.patch("app.actions.handlers.movebank_slot", side_effect=_noop_slot)
 
 
@@ -50,6 +52,62 @@ def mock_state_manager_redis(mocker):
     mocker.patch("app.actions.handlers.state_manager.get_state", AsyncMock(return_value={}))
     mocker.patch("app.actions.handlers.state_manager.set_state", AsyncMock(return_value=None))
     mocker.patch("app.actions.handlers.state_manager.delete_state", AsyncMock(return_value=None))
+    mocker.patch("app.actions.handlers.state_manager.set_if_absent", AsyncMock(return_value=False))
+
+
+@pytest.fixture(autouse=True)
+def mock_schedule(mocker):
+    """Stub the per-bird pull schedule's Redis calls: every bird is due by
+    default and nothing is written. The pure rules (is_due, next_due, overdue)
+    stay real. Tests read or re-program the mocks on the returned object."""
+    from types import SimpleNamespace
+    from app.services.movebank_schedule import ScheduleSnapshot
+
+    target = "app.actions.handlers.movebank_schedule"
+    ns = SimpleNamespace(
+        read_bird=mocker.patch(f"{target}.read_bird", AsyncMock(return_value=(None, False))),
+        read_schedule=mocker.patch(
+            f"{target}.read_schedule",
+            AsyncMock(return_value=ScheduleSnapshot(entries={}, waiting={}, forced=set())),
+        ),
+        record_outcome=mocker.patch(f"{target}.record_outcome", AsyncMock(return_value=None)),
+        mark_waiting=mocker.patch(f"{target}.mark_waiting", AsyncMock(return_value=None)),
+        clear_waiting=mocker.patch(f"{target}.clear_waiting", AsyncMock(return_value=None)),
+        force_due=mocker.patch(f"{target}.force_due", AsyncMock(return_value=None)),
+        clear_forced=mocker.patch(f"{target}.clear_forced", AsyncMock(return_value=None)),
+        # Re-read requests, as dicts under (integration id, "reread_request",
+        # individual id). The mock_state_store fixture points this at its own
+        # dict, so a test seeds and reads requests there.
+        reread_store={},
+    )
+
+    def _key(integration_id, individual_id):
+        return (str(integration_id), "reread_request", individual_id)
+
+    def _raw(integration_id, individual_id):
+        request = ns.reread_store.get(_key(integration_id, individual_id))
+        return json.dumps(request, sort_keys=True) if request else None
+
+    async def read_reread(integration_id, individual_id):
+        return _raw(integration_id, individual_id)
+
+    async def swap_reread(integration_id, individual_id, *, expected, new):
+        """The real one is a single atomic Redis script that also sets or clears
+        the forced flag; here that side effect goes through the force_due and
+        clear_forced mocks so tests can assert on it."""
+        if _raw(integration_id, individual_id) != expected:
+            return False
+        if new:
+            ns.reread_store[_key(integration_id, individual_id)] = json.loads(new)
+            await ns.force_due(integration_id, [individual_id])
+        else:
+            ns.reread_store.pop(_key(integration_id, individual_id), None)
+            await ns.clear_forced(integration_id, individual_id)
+        return True
+
+    ns.read_reread = mocker.patch(f"{target}.read_reread", AsyncMock(side_effect=read_reread))
+    ns.swap_reread = mocker.patch(f"{target}.swap_reread", AsyncMock(side_effect=swap_reread))
+    return ns
 
 
 @pytest.fixture
