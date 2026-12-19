@@ -351,3 +351,47 @@ async def test_within_grace_passes_results_and_errors_through_and_times_out(mock
         await movebank_connections.within_grace(_boom())
     with pytest.raises(asyncio.TimeoutError):
         await movebank_connections.within_grace(_hung())
+
+
+def test_budget_reports_what_was_spent():
+    budget = SlotWaitBudget(30)
+    budget.spend(12)
+    budget.spend(40)  # only what was left can be spent
+    assert budget.spent == 30 and budget.remaining == 0
+
+
+@pytest.mark.asyncio
+async def test_within_grace_never_swallows_a_cancellation():
+    # The command completes in the same loop step in which the caller is
+    # cancelled. (asyncio.wait_for on Python 3.10 returns the result here and
+    # the cancellation is lost.)
+    command = asyncio.get_running_loop().create_future()
+
+    async def _clean_up():
+        return await movebank_connections.within_grace(command)
+    task = asyncio.ensure_future(_clean_up())
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    command.set_result(1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+@pytest.mark.asyncio
+async def test_within_grace_cancels_the_command_when_the_caller_is_cancelled():
+    stopped = []
+
+    async def _hung():
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            stopped.append(True)
+            raise
+    task = asyncio.ensure_future(movebank_connections.within_grace(_hung()))
+    await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0)
+    assert stopped == [True]

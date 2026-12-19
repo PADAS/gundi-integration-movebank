@@ -58,8 +58,21 @@ async def within_grace(awaitable):
     raise asyncio.TimeoutError. For clean-up commands (giving back a slot,
     removing a marker): the Redis client has no timeout of its own, and a
     Redis that stopped answering must not hold a finished or cancelled run
-    open. What was not cleaned up expires on its own."""
-    return await asyncio.wait_for(awaitable, timeout=CANCEL_GRACE_SECONDS)
+    open. What was not cleaned up expires on its own.
+
+    Not asyncio.wait_for: on Python 3.10 it returns the result, and loses the
+    cancellation, when the caller is cancelled in the same loop step in which
+    the command completes. The runner cancels a handler only once."""
+    task = asyncio.ensure_future(awaitable)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=CANCEL_GRACE_SECONDS)
+    except asyncio.CancelledError:
+        task.cancel()
+        raise
+    if not done:
+        task.cancel()
+        raise asyncio.TimeoutError()
+    return task.result()
 
 
 async def finish_before_cancel(awaitable):
@@ -107,8 +120,10 @@ async def _try_acquire(client, key: str, token: str, ttl_seconds: int, ceiling: 
         # A cancellation or a lost reply can arrive after Redis has added the
         # slot. The caller will never know it holds one, so give it back now
         # instead of leaving it taken until it expires. Removing a slot that
-        # was never added does nothing. A cancelled acquire has finished by
-        # now, so the removal cannot overtake it.
+        # was never added does nothing. A cancelled acquire has normally
+        # finished by now, so the removal cannot overtake it. Not always: one
+        # abandoned after CANCEL_GRACE_SECONDS can still be run by Redis after
+        # the removal, and the slot then stays taken until it expires.
         await _release(client, key, token)
         raise
     return bool(acquired)
@@ -148,13 +163,22 @@ class SlotWaitBudget:
 
     def __init__(self, seconds: float):
         self._remaining = max(0.0, float(seconds))
+        self._spent = 0.0
 
     @property
     def remaining(self) -> float:
         return self._remaining
 
+    @property
+    def spent(self) -> float:
+        """Seconds waited so far. A caller timing its own work takes the
+        difference between two readings off the time it measured."""
+        return self._spent
+
     def spend(self, seconds: float) -> None:
-        self._remaining = max(0.0, self._remaining - max(0.0, seconds))
+        seconds = min(self._remaining, max(0.0, seconds))
+        self._remaining -= seconds
+        self._spent += seconds
 
 
 @asynccontextmanager

@@ -231,13 +231,20 @@ async def read_schedule(integration_id: str) -> ScheduleSnapshot:
                             forced={_text(m) for m in (raw_forced or ())})
 
 
-async def read_bird(integration_id: str, individual_id: str) -> Tuple[Optional[BirdSchedule], bool]:
+async def read_bird(integration_id: str, individual_id: str, *,
+                    raise_errors: bool = False) -> Tuple[Optional[BirdSchedule], bool]:
+    """The bird's schedule entry (None for none) and whether it is forced due.
+    A Redis error reads as no entry, so the schedule can never skip a pull;
+    with `raise_errors` it is raised instead, for a caller that already has a
+    reading and must not mistake "could not read" for "no entry"."""
     try:
         pipe = _client().pipeline(transaction=False)
         pipe.hget(schedule_key(integration_id), individual_id)
         pipe.sismember(forced_key(integration_id), individual_id)
         raw, forced = await pipe.execute()
     except redis.RedisError as exc:
+        if raise_errors:
+            raise
         logger.warning(f"Pull schedule unavailable for individual {individual_id}, treating it as due: {exc}")
         return None, False
     return (_parse_entry(raw) if raw is not None else None), bool(forced)

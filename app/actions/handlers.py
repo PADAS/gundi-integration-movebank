@@ -174,7 +174,8 @@ async def _cancel_fetch(task: "asyncio.Task") -> None:
         logger.warning(f"Backfill fetch raised while being cancelled (ignored): {outcome!r}")
 
 
-def _window_fetch_outran_budget(window_started_at: float, budget_seconds: float, now: float = None) -> bool:
+def _window_fetch_outran_budget(window_started_at: float, budget_seconds: float, now: float = None, *,
+                                slot_wait_seconds: float = 0.0) -> bool:
     """True when fetching the current window has consumed at least
     SLOW_WINDOW_BUDGET_FRACTION of the step budget: the window itself is too
     big (or Movebank too slow) for the budget and should be retried smaller.
@@ -182,8 +183,11 @@ def _window_fetch_outran_budget(window_started_at: float, budget_seconds: float,
     Shared by the pull and backfill loops. Running out of budget on the last
     window of a step is the normal case and must NOT shrink the window, so
     the decision is based on how long THIS window's fetching took, not on
-    whether a fetch happened to be in progress at the deadline."""
-    elapsed = (time.monotonic() if now is None else now) - window_started_at
+    whether a fetch happened to be in progress at the deadline.
+
+    `slot_wait_seconds` is how long the window waited for connection slots:
+    that is not fetching, and busy slots must not shrink a window."""
+    elapsed = (time.monotonic() if now is None else now) - window_started_at - slot_wait_seconds
     return elapsed >= settings.SLOW_WINDOW_BUDGET_FRACTION * budget_seconds
 
 
@@ -610,7 +614,14 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
             # and the claim. Now that no other run can, read the schedule again:
             # it says whether the bird is still due, and it is the entry this
             # run's outcome must be recorded against.
-            entry, forced = await movebank_schedule.read_bird(integration_id, ind.id)
+            # A read that fails keeps the first reading: "could not read" must
+            # not become "no entry", which would reset the bird's back-off.
+            try:
+                entry, forced = await movebank_schedule.read_bird(integration_id, ind.id, raise_errors=True)
+            except Exception as exc:
+                logger.warning(
+                    f"Could not read the pull schedule again for {log_reference}; "
+                    f"keeping the first reading: {exc!r}")
             if not _bird_is_due(entry, forced, action_config):
                 return await _skip_not_due(integration_id, ind.id, log_reference)
         return await _pull_due_individual(integration, action_config, entry=entry, forced=forced)
@@ -897,6 +908,7 @@ async def _pull_due_individual(integration, action_config: PullEventsForIndividu
                 window_reads_gps_margin = False
                 gps_range = (0, 0)  # where the GPS records sit in `events`
                 window_started_at = now = None
+                waited_before_window = slot_budget.spent
                 for sensor_type_id in sensor_type_ids:
                     now = time.monotonic()
                     if window_started_at is None:
@@ -996,7 +1008,9 @@ async def _pull_due_individual(integration, action_config: PullEventsForIndividu
                     # Out of time mid-window: nothing from it was sent, so drop the
                     # partial fetch and resume from the saved cursor next tick.
                     if (sensor_event_counts and batch_window_size > min_window
-                            and _window_fetch_outran_budget(window_started_at, 0.5 * settings.MAX_ACTION_EXECUTION_TIME, now=now)):
+                            and _window_fetch_outran_budget(
+                                window_started_at, 0.5 * settings.MAX_ACTION_EXECUTION_TIME, now=now,
+                                slot_wait_seconds=slot_budget.spent - waited_before_window)):
                         # The fetch itself was too slow for the budget: retry a
                         # smaller window next time so a repeat can still make progress.
                         batch_window_size = max(min_window, batch_window_size / 2)
@@ -1367,6 +1381,7 @@ async def _run_reread(integration, action_config: PullEventsForIndividualConfig,
             window_end = min(window_start + window, stop_at)
             events = []
             window_started_at = time.monotonic()
+            waited_before_window = slot_budget.spent
             window_interrupted = False
             try:
                 for sensor_type_id, sensor_stop_at in sensor_stop.items():
@@ -1425,7 +1440,8 @@ async def _run_reread(integration, action_config: PullEventsForIndividualConfig,
                 # budget, the next run must try a smaller one or it would stall
                 # here on every run.
                 if window > min_window and _window_fetch_outran_budget(
-                        window_started_at, 0.5 * settings.MAX_ACTION_EXECUTION_TIME):
+                        window_started_at, 0.5 * settings.MAX_ACTION_EXECUTION_TIME,
+                        slot_wait_seconds=slot_budget.spent - waited_before_window):
                     window = max(min_window, window / 2)
                     reduced_seconds = window.total_seconds()
                     logger.info(

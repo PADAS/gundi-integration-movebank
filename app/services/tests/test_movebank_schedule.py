@@ -460,3 +460,13 @@ async def test_pull_marker_calls_raise_on_redis_errors(mock_redis):
 def test_pull_marker_key_is_per_integration_and_bird():
     assert movebank_schedule.pull_marker_key("i1", "b1") != movebank_schedule.pull_marker_key("i1", "b2")
     assert movebank_schedule.pull_marker_key("i1", "b1") != movebank_schedule.pull_marker_key("i2", "b1")
+
+
+@pytest.mark.asyncio
+async def test_read_bird_can_raise_on_a_redis_error(mock_redis):
+    # A caller that already has a reading must be able to tell "no entry" from
+    # "could not read".
+    mock_redis.pipe.execute = AsyncMock(side_effect=redis_errors.RedisError("down"))
+    assert await read_bird(INTEGRATION, "b1") == (None, False)
+    with pytest.raises(redis_errors.RedisError):
+        await read_bird(INTEGRATION, "b1", raise_errors=True)

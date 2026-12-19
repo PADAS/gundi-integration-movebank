@@ -4307,6 +4307,49 @@ async def test_pull_events_shrinks_window_when_time_runs_out_between_sensors(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("slot_wait, halved", [(30, False), (0, True)])
+async def test_pull_does_not_count_the_slot_wait_as_slow_fetching(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, slot_wait, halved
+):
+    # A window is halved when fetching it took 135 s or more of the 270 s budget.
+    # The second window here is interrupted 140 s after it started. When 30 s of
+    # that was spent waiting for a connection slot, Movebank was not slow and
+    # the window keeps its size.
+    from contextlib import asynccontextmanager
+    key = (str(integration.id), "pull_events_for_individual", "111")
+    gen, _calls = make_sized_events_generator([100])
+    mock_movebank_client.get_individual_events_by_time = gen
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+    now, entries = [0.0], []
+    mocker.patch("app.actions.handlers.time.monotonic", side_effect=lambda: now[0])
+
+    @asynccontextmanager
+    async def _slot(username, *, budget, ceiling):
+        entries.append(now[0])
+        if now[0] < 130:
+            now[0] += 65  # the first window's queries: quick
+        elif now[0] < 270:
+            budget.spend(slot_wait)
+            now[0] += 140  # waiting for the slot, then the query
+        yield
+    mocker.patch("app.actions.handlers.wait_for_movebank_slot", _slot)
+
+    result = await action_pull_events_for_individual(
+        integration=integration,
+        action_config=_sub_action_config(
+            maximum_lookback_hours=360,
+            individual_overrides={"sensor_type_ids": "gps,accessory-measurements"}))
+
+    assert result["observations_sent"] > 0  # the first window went out
+    assert now[0] >= 270, entries  # and the second ran into the time budget
+    saved = IndividualState.parse_obj(mock_state_store[key])
+    if halved:
+        assert saved.window_seconds == timedelta(days=5).total_seconds() / 2
+    else:
+        assert saved.window_seconds is None
+
+
+@pytest.mark.asyncio
 async def test_pull_observations_passes_the_subject_type_to_each_individual(
         mocker, integration, mock_auth_config, mock_movebank_client
 ):
@@ -6223,6 +6266,27 @@ async def test_outcome_is_recorded_against_the_schedule_read_after_the_claim(
     await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
 
     assert mock_schedule.record_outcome.await_args.kwargs["previous"] is fresh
+
+
+@pytest.mark.asyncio
+async def test_failed_second_schedule_read_keeps_the_first_reading(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    # A Redis error on the read after the claim must not turn a known entry
+    # into "no entry": the outcome would be recorded against nothing, resetting
+    # the bird's back-off.
+    from redis import exceptions as redis_errors
+    from app.services.movebank_schedule import BirdSchedule
+    first = BirdSchedule(due_at=time.time() - 60, events_seen=100, empty_streak=6)
+    mock_schedule.read_bird.side_effect = [(first, True), redis_errors.RedisError("blip")]
+    mock_movebank_client.get_individual_events_by_time = make_events_generator([])
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+
+    await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    assert mock_schedule.read_bird.await_args_list[1].kwargs == {"raise_errors": True}
+    assert mock_schedule.record_outcome.await_args.kwargs["previous"] is first
+    assert _marker_key(integration) not in mock_schedule.markers
 
 
 @pytest.mark.asyncio
