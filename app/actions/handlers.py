@@ -40,7 +40,8 @@ from app.services.activity_logger import activity_logger, log_action_activity, L
 from app.services.errors import IntegrationRateLimitError
 from app.services.gundi import send_observations_to_gundi
 from app.services.utils import find_config_for_action
-from app.services.movebank_connections import movebank_slot, NoConnectionSlot, wait_for_movebank_slot
+from app.services.movebank_connections import (
+    movebank_slot, NoConnectionSlot, SlotWaitBudget, wait_for_movebank_slot)
 from app.services.state import IntegrationStateManager
 
 
@@ -644,12 +645,18 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
             return await not_pullable({"skipped": "no_supported_sensors"},
                                       f"no supported sensor types in '{ind.sensor_type_ids}'")
 
+        # One allowance for the whole run: every query of this run (the re-read's
+        # or the pull's) waits for its connection slot out of the same budget, so a
+        # run with many queries cannot hold a request open waiting again and again.
+        slot_budget = SlotWaitBudget(settings.PULL_SLOT_WAIT_SECONDS)
+
         # An operator-queued re-read takes this whole run (a forced bird is always due).
         reread_raw, readable = await _reread_for_pull(integration_id, ind.id, log_reference)
         if reread_raw:
             reread_result = await _run_reread(
                 integration, action_config, reread_raw,
-                sensor_type_ids=sensor_type_ids, finish=finish, log_reference=log_reference)
+                sensor_type_ids=sensor_type_ids, finish=finish, log_reference=log_reference,
+                slot_budget=slot_budget)
             if reread_result is not None:
                 return reread_result
         elif forced and readable:
@@ -840,8 +847,9 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
                     try:
                         while queries:
                             range_start, range_end = queries.pop(0)
-                            async with movebank_slot(
-                                    auth_config.username, ceiling=settings.MOVEBANK_PULL_MAX_CONNECTIONS):
+                            async with wait_for_movebank_slot(
+                                    auth_config.username, budget=slot_budget,
+                                    ceiling=settings.MOVEBANK_PULL_MAX_CONNECTIONS):
                                 # The client's own event-id filter is off (0): the id rule
                                 # applies only at or before the timestamp cursor.
                                 async for event in mb.get_individual_events_by_time(
@@ -876,7 +884,8 @@ async def action_pull_events_for_individual(integration, action_config: PullEven
                                 count = 0
                                 queries.append((margin_start, end_at))
                     except NoConnectionSlot:
-                        # Budget exhausted (e.g. a backfill is saturating it). Prior
+                        # No slot came free within the run's wait (e.g. a backfill is
+                        # saturating the connection budget). Prior
                         # windows already persisted their cursors, so skip cleanly and
                         # resume from the saved cursor on the next scheduled tick —
                         # rather than raising a noisy action failure. This window's
@@ -1110,7 +1119,8 @@ def _reread_json(request: dict) -> str:
 
 
 async def _run_reread(integration, action_config: PullEventsForIndividualConfig, request_raw: str, *,
-                      sensor_type_ids: list, finish, log_reference: str) -> Optional[dict]:
+                      sensor_type_ids: list, finish, log_reference: str,
+                      slot_budget: SlotWaitBudget) -> Optional[dict]:
     """Carry out an operator-queued re-read for one individual: fetch each sensor
     again from `from` up to that sensor's own saved cursor (or now, when it has
     none), with no event-id filter, and send it. A sensor whose cursor is at or
@@ -1286,8 +1296,9 @@ async def _run_reread(integration, action_config: PullEventsForIndividualConfig,
                         break
 
                     async def _fetch_sensor(sensor_type_id=sensor_type_id, sensor_stop_at=sensor_stop_at):
-                        async with movebank_slot(
-                                auth_config.username, ceiling=settings.MOVEBANK_PULL_MAX_CONNECTIONS):
+                        async with wait_for_movebank_slot(
+                                auth_config.username, budget=slot_budget,
+                                ceiling=settings.MOVEBANK_PULL_MAX_CONNECTIONS):
                             async for event in mb.get_individual_events_by_time(
                                 study_id=action_config.study_id,
                                 individual_id=ind.id,
