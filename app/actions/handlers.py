@@ -1172,6 +1172,7 @@ async def _run_reread(integration, action_config: PullEventsForIndividualConfig,
         await _settle_reread(integration_id, ind.id, expected=request_raw, log_reference=log_reference)
         return None
     stop_at = max(sensor_stop.values())
+    first_window_start = window_start
 
     # The bird's usual window size, as in the steady-state pull.
     window = _compute_batch_window(ind.number_of_events, (now - ind.timestamp_start).total_seconds())
@@ -1187,6 +1188,27 @@ async def _run_reread(integration, action_config: PullEventsForIndividualConfig,
     windows_sent = 0
     replaced = False  # also set when progress could not be stored (store_failed)
     store_failed = False
+
+    async def seed_missing_cursors() -> None:
+        """A sensor with no cursor was re-read up to a fixed moment, possibly days
+        ago. Left without a cursor, the pull would start from its lookback before
+        now and skip everything in between, so its cursor is set to that moment.
+        Called before the request is deleted: if this write fails the request is
+        still there and the next run does it again."""
+        if not fixed_stops:
+            return
+        state = cursor_state
+        if state is None:
+            state = IndividualState(
+                individual_id=ind.id, study_id=action_config.study_id, local_identifier=ind.local_identifier)
+            # The pull now owns everything from the operator's start (just sent);
+            # a later backfill needs this floor to know what is left to fill.
+            state.coverage_start = _parse_utc(request.get("start")) or first_window_start
+        for stid, stop in fixed_stops.items():
+            if state.get_sensor_state(int(stid)).latest_timestamp is None:
+                state.update_sensor_state(int(stid), datetime.fromisoformat(stop), 0)
+        await state_manager.set_state(
+            integration_id, CURSOR_STATE_ACTION_ID, json.loads(state.json()), source_id=ind.id)
 
     async def save_progress(new_request: Optional[dict]) -> bool:
         """Store progress (None: the re-read is finished) unless the request is
@@ -1336,6 +1358,8 @@ async def _run_reread(integration, action_config: PullEventsForIndividualConfig,
             windows_sent += 1
             window_start = window_end
             done = window_start >= stop_at
+            if done:
+                await seed_missing_cursors()
             if not await save_progress(None if done else progress_request()):
                 replaced = True
                 break
@@ -1351,17 +1375,6 @@ async def _run_reread(integration, action_config: PullEventsForIndividualConfig,
                             movebank_schedule.REREAD, clear_waiting=windows_sent > 0)
     if window_start >= stop_at:
         logger.info(f"Re-read finished for {log_reference}: {observations_sent} observations sent.")
-        if fixed_stops:
-            # A sensor with no cursor was re-read up to a fixed moment, possibly
-            # days ago. Left without a cursor, the pull would start from its
-            # lookback before now and skip everything in between.
-            state = cursor_state or IndividualState(
-                individual_id=ind.id, study_id=action_config.study_id, local_identifier=ind.local_identifier)
-            for stid, stop in fixed_stops.items():
-                if state.get_sensor_state(int(stid)).latest_timestamp is None:
-                    state.update_sensor_state(int(stid), datetime.fromisoformat(stop), 0)
-            await state_manager.set_state(
-                integration_id, CURSOR_STATE_ACTION_ID, json.loads(state.json()), source_id=ind.id)
         # Recorded as due now, not as a successful pull: the regular pull has not
         # run since the re-read began, so it must not wait out a recheck interval.
         return await finish({"reread": "done", "observations_sent": observations_sent},

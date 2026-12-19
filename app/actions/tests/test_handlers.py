@@ -5660,7 +5660,7 @@ async def test_reread_of_a_sensor_without_a_cursor_keeps_its_first_stop_across_r
     mocker.patch("app.actions.handlers.MAXIMUM_RECORDS_PER_INDIVIDUAL", 1)
     key = (str(integration.id), "reread_request", "111")
     reread_from = (datetime.now(tz=timezone.utc) - timedelta(days=12)).replace(microsecond=0)
-    mock_state_store[key] = {"from": reread_from.isoformat()}
+    mock_state_store[key] = {"from": reread_from.isoformat(), "start": reread_from.isoformat()}
     events = [_gps_event(300 + i, _fmt(reread_from + timedelta(days=1 + 5 * i))) for i in range(3)]
     gen, calls = _movebank_records(events)
     mock_movebank_client.get_individual_events_by_time = gen
@@ -5672,7 +5672,7 @@ async def test_reread_of_a_sensor_without_a_cursor_keeps_its_first_stop_across_r
     assert "653" in stops
     first_stop = datetime.fromisoformat(stops["653"])
 
-    # A later run, with a fixed clock well after the first: the stop has not moved.
+    # Later runs keep the stop the first one stored.
     for _ in range(4):
         result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
         if result.get("reread") == "done":
@@ -5680,6 +5680,31 @@ async def test_reread_of_a_sensor_without_a_cursor_keeps_its_first_stop_across_r
         assert mock_state_store[key]["stops"] == stops
     assert result["reread"] == "done"
     assert max(c["timestamp_end"] for c in calls) == first_stop
+    # The pull carries on from the stop, and a later backfill can tell what the
+    # pull owns: the floor is where the re-read started.
+    state = IndividualState.parse_obj(mock_state_store[(str(integration.id), "pull_events_for_individual", "111")])
+    assert state.get_sensor_state(653).latest_timestamp == first_stop
+    assert state.coverage_start == reread_from
+
+
+@pytest.mark.asyncio
+async def test_reread_seeds_the_missing_cursor_before_it_drops_the_request(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    # If the cursor write fails, the request must still be there for the next run.
+    import app.actions.handlers as handlers
+    key = (str(integration.id), "reread_request", "111")
+    reread_from = datetime.now(tz=timezone.utc) - timedelta(days=2)
+    mock_state_store[key] = {"from": reread_from.isoformat()}
+    gen, _ = _ranged_events_generator([])
+    mock_movebank_client.get_individual_events_by_time = gen
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+    mocker.patch.object(handlers.state_manager, "set_state", AsyncMock(side_effect=RuntimeError("store down")))
+
+    with pytest.raises(RuntimeError):
+        await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    assert key in mock_state_store
 
 
 @pytest.mark.asyncio
