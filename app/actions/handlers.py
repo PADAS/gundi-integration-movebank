@@ -9,6 +9,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+import httpx
 import pydantic
 import redis.asyncio as redis_asyncio
 from dateutil.parser import parse as parse_date
@@ -2372,6 +2373,10 @@ async def _run_backfill_step(integration, action_config: BackfillEventsForIndivi
     # publish, is_done, snapshot) raised while wrapped in this try, an already
     # -completed individual would be retried/abandoned and _finalize would run a
     # second time, double-counting record_completion/decr_in_flight.
+    # Set only where a Movebank fetch itself could not connect. The Gundi send
+    # raises the same httpx errors when its retries run out, and that can
+    # happen late in the step, so the type alone must not choose the wait.
+    movebank_unreachable = False
     try:
         async with mb_client as mb:
             while cursor > action_config.start and time.monotonic() < deadline:
@@ -2422,7 +2427,11 @@ async def _run_backfill_step(integration, action_config: BackfillEventsForIndivi
                         await _cancel_fetch(fetch_task)
                         raise
                     if done:
-                        fetch_task.result()  # re-raises the fetch's own exception unchanged
+                        try:
+                            fetch_task.result()  # re-raises the fetch's own exception unchanged
+                        except (httpx.ConnectTimeout, httpx.ConnectError):
+                            movebank_unreachable = True
+                            raise
                     else:
                         await _cancel_fetch(fetch_task)
                         window_interrupted = True
@@ -2578,7 +2587,14 @@ async def _run_backfill_step(integration, action_config: BackfillEventsForIndivi
     except Exception as exc:
         attempts = await job.incr_attempts(ind.id)
         if attempts <= BACKFILL_MAX_ATTEMPTS:
-            await _delay_before_retrigger(settings.BACKFILL_NO_SLOT_RETRY_DELAY_SECONDS)
+            # A call that could not connect fails within seconds when
+            # MOVEBANK_CONNECT_FAIL_FAST is on, so the wait has to supply the
+            # spacing the client's own retries used to: otherwise an outage of
+            # a minute or two would use up every attempt.
+            await _delay_before_retrigger(
+                settings.BACKFILL_UNREACHABLE_RETRY_DELAY_SECONDS if movebank_unreachable
+                else settings.BACKFILL_NO_SLOT_RETRY_DELAY_SECONDS
+            )
             await _publish_next_step(job, integration_id, action_config, lease)
             logger.info(f"Backfill {action_config.job_id}/{ind.id}: attempt {attempts} failed ({exc}); retrying")
             return {"status": "retry", "attempts": attempts}

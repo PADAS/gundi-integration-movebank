@@ -11,6 +11,7 @@ from movebank_client import MovebankClient as _MovebankClient
 # through this namespace (e.g. `client.MBForbiddenError` in app/actions/handlers.py).
 from movebank_client.errors import MBClientError, MBForbiddenError
 
+from app import settings
 from app.services.errors import ConfigurationNotFound
 from app.services.study_attributes_cache import (
     get_cached_study_attributes,
@@ -21,16 +22,24 @@ from app.services.utils import find_config_for_action
 logger = logging.getLogger(__name__)
 
 DEFAULT_MOVEBANK_BASE_URL = "https://www.movebank.org"
+# How many times the connection itself is retried when failing fast (the
+# library's default is 5). One retry covers a single dropped handshake.
+CONNECT_RETRIES_WHEN_FAILING_FAST = 1
 
 
 class MovebankClient(_MovebankClient):
     """Defaults base_url to the public Movebank server when the integration
     record leaves it unset (None or empty string), and backs the study-attribute
-    lookup with a shared Redis cache."""
+    lookup with a shared Redis cache. With MOVEBANK_CONNECT_FAIL_FAST on, a
+    call that cannot open a connection gives up after one connection retry,
+    unless the caller passes its own retry options."""
 
     def __init__(self, **kwargs):
         if not kwargs.get("base_url"):
             kwargs["base_url"] = DEFAULT_MOVEBANK_BASE_URL
+        if settings.MOVEBANK_CONNECT_FAIL_FAST:
+            kwargs.setdefault("retry_connect_failures", False)
+            kwargs.setdefault("max_http_retries", CONNECT_RETRIES_WHEN_FAILING_FAST)
         super().__init__(**kwargs)
 
     async def get_study_attributes(self, study_id: str = None, sensor_type_id: str = None) -> list:
