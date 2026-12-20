@@ -13,6 +13,13 @@ STUDY_LISTING_SLOT_WAIT_SECONDS = env.int("STUDY_LISTING_SLOT_WAIT_SECONDS", 45)
 # How long one per-bird pull (or re-read) run may wait, in total across all its
 # queries, for a free connection slot before it skips. 0 skips at once.
 PULL_SLOT_WAIT_SECONDS = env.int("PULL_SLOT_WAIT_SECONDS", 30)
+# How long a run that carries out an operator-queued re-read waits, in total,
+# for a free connection slot. Much longer than a regular pull's wait: re-reads
+# are rare, and with the short wait one can lose the slot on every run for
+# days, which also holds back the bird's regular pulls. The time spent waiting
+# is added to the re-read's time for fetching, so the two together must stay
+# under MAX_ACTION_EXECUTION_TIME (240 + 270 with the default 540).
+REREAD_SLOT_WAIT_SECONDS = env.int("REREAD_SLOT_WAIT_SECONDS", 240)
 # When on, a Movebank call that cannot open a connection (connect timeout or
 # connect error) gives up after one retry of the connection itself, about 6
 # seconds, instead of being tried again by the client's retry loop. A call that
