@@ -6071,7 +6071,8 @@ async def test_reread_shares_the_run_budget_and_pauses_when_it_runs_out(
         seen.append(kwargs)
         raise NoConnectionSlot("full")
     mocker.patch("app.actions.handlers.wait_for_movebank_slot", _raise)
-    mocker.patch("app.actions.handlers.settings.PULL_SLOT_WAIT_SECONDS", 9)
+    mocker.patch("app.actions.handlers.settings.PULL_SLOT_WAIT_SECONDS", 4)
+    mocker.patch("app.actions.handlers.settings.REREAD_SLOT_WAIT_SECONDS", 9)   # its own, longer wait
     _seed_reread(mock_state_store, integration)
     mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
 
@@ -6081,6 +6082,63 @@ async def test_reread_shares_the_run_budget_and_pauses_when_it_runs_out(
     assert isinstance(seen[0]["budget"], SlotWaitBudget) and seen[0]["budget"].remaining == 9
     assert seen[0]["ceiling"] == 20
     assert (str(integration.id), "reread_request", "111") in mock_state_store
+
+
+@pytest.mark.asyncio
+async def test_regular_pull_keeps_the_short_slot_wait(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule
+):
+    from app.services.movebank_connections import NoConnectionSlot
+    seen = []
+
+    def _raise(username, **kwargs):
+        seen.append(kwargs)
+        raise NoConnectionSlot("full")
+    mocker.patch("app.actions.handlers.wait_for_movebank_slot", _raise)
+    mocker.patch("app.actions.handlers.settings.PULL_SLOT_WAIT_SECONDS", 4)
+    mocker.patch("app.actions.handlers.settings.REREAD_SLOT_WAIT_SECONDS", 9)
+
+    result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    assert result["skipped"] == "no_connection_slot"
+    assert seen[0]["budget"].remaining == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("counted_as_waiting, finished", [(True, True), (False, False)])
+async def test_reread_time_spent_waiting_for_a_slot_does_not_use_up_its_time_budget(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store, mock_schedule,
+        counted_as_waiting, finished
+):
+    # The re-read's first query takes 280 s to return, past the 270 s it has for
+    # fetching. When that time was spent waiting for a connection slot, the
+    # re-read still has its fetching time and reads the remaining windows; when
+    # it was Movebank being slow, it stops and carries on next run.
+    from contextlib import asynccontextmanager
+    _seed_reread(mock_state_store, integration)
+    gen, _ = _ranged_events_generator([_gps_event(300, "2026-12-03 10:00:00"),
+                                       _gps_event(301, "2026-12-12 10:00:00")])
+    mock_movebank_client.get_individual_events_by_time = gen
+    mocker.patch("app.actions.handlers.send_observations_to_gundi", AsyncMock(return_value=[]))
+    mocker.patch("app.actions.handlers.settings.MAX_ACTION_EXECUTION_TIME", 540)
+    mocker.patch("app.actions.handlers.settings.REREAD_SLOT_WAIT_SECONDS", 300)
+    now, entries = [0.0], []
+    mocker.patch("app.actions.handlers.time.monotonic", side_effect=lambda: now[0])
+
+    @asynccontextmanager
+    async def _slot(username, *, budget, ceiling):
+        entries.append(now[0])
+        if len(entries) == 1:
+            if counted_as_waiting:
+                budget.spend(280)
+            now[0] += 280
+        yield
+    mocker.patch("app.actions.handlers.wait_for_movebank_slot", _slot)
+
+    result = await action_pull_events_for_individual(integration=integration, action_config=_sub_action_config())
+
+    assert (result["reread"] == "done") is finished, (result, entries)
+    assert (result["observations_sent"] == 2) is finished
 
 
 # --- One pull per bird at a time (the "pull in flight" marker) ---

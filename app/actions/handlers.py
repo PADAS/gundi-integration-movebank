@@ -747,10 +747,13 @@ async def _pull_due_individual(integration, action_config: PullEventsForIndividu
         # An operator-queued re-read takes this whole run (a forced bird is always due).
         reread_raw, readable = await _reread_for_pull(integration_id, ind.id, log_reference)
         if reread_raw:
+            # A re-read waits much longer for a slot than a pull does: with the
+            # pull's short wait it can lose the slot on every run for days,
+            # and the bird gets no regular pull while it is pending.
             reread_result = await _run_reread(
                 integration, action_config, reread_raw,
                 sensor_type_ids=sensor_type_ids, finish=finish, log_reference=log_reference,
-                slot_budget=slot_budget)
+                slot_budget=SlotWaitBudget(_reread_slot_wait_seconds()))
             if reread_result is not None:
                 return reread_result
         elif forced and readable:
@@ -1215,6 +1218,18 @@ def _reread_json(request: dict) -> str:
     return json.dumps(request, sort_keys=True)
 
 
+# Left of the execution limit after a re-read's slot wait and fetching time, for
+# sending the last window and saving progress.
+REREAD_FINISHING_MARGIN_SECONDS = 30
+
+
+def _reread_slot_wait_seconds() -> float:
+    """REREAD_SLOT_WAIT_SECONDS, cut down so that the wait plus the re-read's
+    fetching time (half the execution limit) leaves the finishing margin."""
+    longest = 0.5 * settings.MAX_ACTION_EXECUTION_TIME - REREAD_FINISHING_MARGIN_SECONDS
+    return max(0.0, min(float(settings.REREAD_SLOT_WAIT_SECONDS), longest))
+
+
 async def _run_reread(integration, action_config: PullEventsForIndividualConfig, request_raw: str, *,
                       sensor_type_ids: list, finish, log_reference: str,
                       slot_budget: SlotWaitBudget) -> Optional[dict]:
@@ -1369,7 +1384,14 @@ async def _run_reread(integration, action_config: PullEventsForIndividualConfig,
     device_name = _display_name(ind)
     auth_config = client.get_auth_config(integration)
     observations_sent = 0
-    deadline = time.monotonic() + 0.5 * settings.MAX_ACTION_EXECUTION_TIME
+    fetching_started_at = time.monotonic()
+
+    def time_left() -> float:
+        """Of the re-read's time for fetching. Time spent waiting for a
+        connection slot is not fetching and is given back."""
+        return (fetching_started_at + 0.5 * settings.MAX_ACTION_EXECUTION_TIME
+                + slot_budget.spent - time.monotonic())
+
     mb_client = client.MovebankClient(
         base_url=integration.base_url,
         username=auth_config.username,
@@ -1378,7 +1400,7 @@ async def _run_reread(integration, action_config: PullEventsForIndividualConfig,
     async with mb_client as mb:
         while (window_start < stop_at
                and observations_sent < MAXIMUM_RECORDS_PER_INDIVIDUAL
-               and time.monotonic() < deadline):
+               and time_left() > 0):
             window_end = min(window_start + window, stop_at)
             events = []
             window_started_at = time.monotonic()
@@ -1388,10 +1410,13 @@ async def _run_reread(integration, action_config: PullEventsForIndividualConfig,
                 for sensor_type_id, sensor_stop_at in sensor_stop.items():
                     if window_start >= sensor_stop_at:
                         continue  # this sensor's range is already read
-                    remaining = deadline - time.monotonic()
+                    remaining = time_left()
                     if remaining <= 0:
                         window_interrupted = True
                         break
+                    # The fetch below waits for its slot first, so its cut-off
+                    # allows for the longest wait still open to this run.
+                    remaining += slot_budget.remaining
 
                     async def _fetch_sensor(sensor_type_id=sensor_type_id, sensor_stop_at=sensor_stop_at):
                         async with wait_for_movebank_slot(

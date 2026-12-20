@@ -114,6 +114,11 @@ another service owns.
 - `PULL_SLOT_WAIT_SECONDS` (default 30) — how long one per-bird pull or re-read
   run waits, in total across all its queries, for a free connection slot
   before it skips. 0 skips at once.
+- `REREAD_SLOT_WAIT_SECONDS` (default 240) — the same wait for a run that
+  carries out a queued re-read. Longer, because a re-read that keeps losing the
+  slot also holds back the bird's regular pulls. Time spent waiting is added
+  to the re-read's fetching time; the wait is cut down to leave 30 seconds of
+  the execution limit after both.
 - `MOVEBANK_CONNECT_FAIL_FAST` (default true) — a Movebank call that cannot
   open a connection gives up after one connection retry (about 6 seconds)
   instead of retrying for about a minute while holding its connection slot.
