@@ -1830,6 +1830,40 @@ async def test_backfill_individual_unreachable_movebank_waits_longer_before_the_
 
 
 @pytest.mark.asyncio
+async def test_backfill_individual_unreachable_gundi_keeps_the_short_wait(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store,
+        mock_step_claim_and_delay,
+):
+    """The Gundi send raises the same httpx connection errors once its own
+    retries run out, and it can fail late in a step. Only a Movebank fetch that
+    could not connect gets the longer wait."""
+    from app.actions.configurations import BackfillEventsForIndividualConfig
+    from datetime import datetime, timezone
+
+    async def _events(**kwargs):
+        yield _gps_event(300, "2026-12-03 10:00:00")
+    mock_movebank_client.get_individual_events_by_time = _events
+    mocker.patch("app.actions.handlers.send_observations_to_gundi",
+                 AsyncMock(side_effect=httpx.ConnectError("gundi unreachable")))
+    mock_incr = mocker.patch("app.actions.backfill_queue.BackfillJob.incr_attempts", AsyncMock(return_value=1))
+    mocker.patch("app.actions.handlers.trigger_action", AsyncMock())
+    mocker.patch("app.actions.handlers.settings.BACKFILL_NO_SLOT_RETRY_DELAY_SECONDS", 15)
+    mocker.patch("app.actions.handlers.settings.BACKFILL_UNREACHABLE_RETRY_DELAY_SECONDS", 60)
+
+    result = await action_backfill_events_for_individual(
+        integration=integration,
+        action_config=BackfillEventsForIndividualConfig(
+            study_id="12345", individual=INDIVIDUAL_ROW, job_id="job-1",
+            start=datetime(2026, 12, 1, tzinfo=timezone.utc), end=datetime(2026, 12, 5, tzinfo=timezone.utc),
+        ),
+    )
+
+    assert result == {"status": "retry", "attempts": 1}
+    assert mock_incr.await_count == 1
+    mock_step_claim_and_delay.assert_awaited_once_with(15)
+
+
+@pytest.mark.asyncio
 async def test_backfill_dispatch_resets_the_chain_and_publishes_step_zero(mocker, integration):
     from app.actions.backfill_queue import BackfillJob
     from app.actions.configurations import BackfillEventsForIndividualConfig
