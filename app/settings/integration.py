@@ -21,6 +21,15 @@ PULL_SLOT_WAIT_SECONDS = env.int("PULL_SLOT_WAIT_SECONDS", 30)
 # as before. false restores the client's own retries (about a minute per call
 # that cannot connect).
 MOVEBANK_CONNECT_FAIL_FAST = env.bool("MOVEBANK_CONNECT_FAIL_FAST", True)
+# When on, an instance that has never had an answer from Movebank, has had at
+# least 5 calls fail to connect over at least 30 seconds, and can see in Redis
+# that another instance reached Movebank since it began failing, shuts itself
+# down so Cloud Run replaces it. During a real Movebank outage nobody retires.
+MOVEBANK_RETIRE_UNREACHABLE_INSTANCES = env.bool("MOVEBANK_RETIRE_UNREACHABLE_INSTANCES", True)
+# Where a retiring instance asks what address its outbound traffic comes from,
+# for the retirement warning. A plain-text "what is my IP" service; the request
+# carries no data. Empty turns the lookup off.
+OUTBOUND_ADDRESS_LOOKUP_URL = env.str("OUTBOUND_ADDRESS_LOOKUP_URL", "https://checkip.amazonaws.com")
 # How long a study's attribute list is cached in Redis. This list is study
 # configuration (which fields the study advertises for a sensor type), so it
 # changes only when a study owner reconfigures. Caching it shared-per-study

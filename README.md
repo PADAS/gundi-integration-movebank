@@ -119,6 +119,14 @@ another service owns.
   instead of retrying for about a minute while holding its connection slot.
   Read timeouts, 5xx and 429 answers are retried as before. `false` restores
   the client's own retries.
+- `MOVEBANK_RETIRE_UNREACHABLE_INSTANCES` (default true) — an instance that
+  has never had an answer from Movebank, after at least 5 calls that could not
+  connect over at least 30 seconds, shuts itself down so Cloud Run replaces
+  it, provided another instance reached Movebank since it began failing.
+  During a real Movebank outage no instance retires.
+- `OUTBOUND_ADDRESS_LOOKUP_URL` (default `https://checkip.amazonaws.com`) —
+  a retiring instance asks this plain-text service for its outbound address
+  and logs it in the retirement warning. Empty turns the lookup off.
 - `ACCESSORY_SETTLING_HOURS` (default 12) — how far back accessory-measurements
   queries re-read, since those records can arrive hours late.
 - `GPS_SETTLING_HOURS` (default 72) — how far back GPS queries re-read, so fixes

@@ -3,7 +3,9 @@ import io
 import logging
 from datetime import datetime, timezone
 from typing import Dict, Optional, Union
+from urllib.parse import urlsplit
 
+import httpx
 import pydantic
 from dateutil.parser import parse as parse_date
 from movebank_client import MovebankClient as _MovebankClient
@@ -12,6 +14,7 @@ from movebank_client import MovebankClient as _MovebankClient
 from movebank_client.errors import MBClientError, MBForbiddenError
 
 from app import settings
+from app.services import movebank_reachability
 from app.services.errors import ConfigurationNotFound
 from app.services.study_attributes_cache import (
     get_cached_study_attributes,
@@ -41,6 +44,37 @@ class MovebankClient(_MovebankClient):
             kwargs.setdefault("retry_connect_failures", False)
             kwargs.setdefault("max_http_retries", CONNECT_RETRIES_WHEN_FAILING_FAST)
         super().__init__(**kwargs)
+
+    def _is_public_movebank(self) -> bool:
+        try:
+            host = (urlsplit(self.base_url).hostname or "").lower()
+        except ValueError:
+            return False
+        return host == urlsplit(DEFAULT_MOVEBANK_BASE_URL).hostname
+
+    async def _call_api(self, *args, **kwargs):
+        """The library's call, reporting to movebank_reachability whether
+        Movebank answered or could not be connected to, so an instance that
+        can never connect retires itself. Results and errors pass through
+        unchanged."""
+        if not self._is_public_movebank():
+            # Another host (a test server, a mistyped address) says nothing
+            # about whether this instance can reach Movebank.
+            return await super()._call_api(*args, **kwargs)
+        try:
+            response = await super()._call_api(*args, **kwargs)
+        except (httpx.ConnectTimeout, httpx.ConnectError):
+            await movebank_reachability.record_connect_failure()
+            raise
+        except httpx.TransportError:
+            # A read or pool timeout says nothing either way about connecting.
+            raise
+        except Exception:
+            # Any other error (429 give-up, 403, 5xx) means Movebank answered.
+            await movebank_reachability.record_answer()
+            raise
+        await movebank_reachability.record_answer()
+        return response
 
     async def get_study_attributes(self, study_id: str = None, sensor_type_id: str = None) -> list:
         """Three-layer lookup: this client instance, then Redis, then Movebank.

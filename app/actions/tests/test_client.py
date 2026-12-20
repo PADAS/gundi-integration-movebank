@@ -1,5 +1,6 @@
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from movebank_client import MovebankClient as _MovebankClient
 
@@ -255,3 +256,100 @@ def test_client_keeps_a_callers_own_retry_options(mocker):
     c = _built(mocker, True, retry_connect_failures=True, max_http_retries=4)
     assert c.retry_connect_failures is True
     assert c.max_retries == 4
+
+
+@pytest.fixture
+def reachability(mocker):
+    answer = mocker.patch("app.actions.client.movebank_reachability.record_answer", new=AsyncMock())
+    failure = mocker.patch(
+        "app.actions.client.movebank_reachability.record_connect_failure", new=AsyncMock(return_value=False))
+    return answer, failure
+
+
+def _upstream_call(mocker, **kwargs):
+    return mocker.patch.object(_MovebankClient, "_call_api", new=AsyncMock(**kwargs))
+
+
+@pytest.mark.asyncio
+async def test_a_movebank_response_counts_as_an_answer(mocker, mb_client, reachability):
+    answer, failure = reachability
+    _upstream_call(mocker, return_value="response")
+
+    assert await mb_client._call_api(url="https://x", params=()) == "response"
+
+    assert answer.await_count == 1 and failure.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_an_error_answer_from_movebank_still_counts_as_an_answer(mocker, mb_client, reachability):
+    from movebank_client.errors import MBRateLimitError
+    answer, failure = reachability
+    _upstream_call(mocker, side_effect=MBRateLimitError("Rate limit retries exhausted"))
+
+    with pytest.raises(MBRateLimitError):
+        await mb_client._call_api(url="https://x", params=())
+
+    assert answer.await_count == 1 and failure.await_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [httpx.ConnectTimeout("timed out"), httpx.ConnectError("refused")])
+async def test_a_call_that_cannot_connect_is_reported_and_still_raises(mocker, mb_client, reachability, error):
+    answer, failure = reachability
+    _upstream_call(mocker, side_effect=error)
+
+    with pytest.raises(type(error)):
+        await mb_client._call_api(url="https://x", params=())
+
+    assert failure.await_count == 1 and answer.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_a_read_timeout_counts_as_neither(mocker, mb_client, reachability):
+    answer, failure = reachability
+    _upstream_call(mocker, side_effect=httpx.ReadTimeout("slow"))
+
+    with pytest.raises(httpx.ReadTimeout):
+        await mb_client._call_api(url="https://x", params=())
+
+    assert answer.await_count == 0 and failure.await_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("base_url", ["https://movebank.example.org", "http://10.0.0.5:8080", "https://www.movebank.org.evil.test"])
+async def test_calls_to_another_host_say_nothing_about_reaching_movebank(mocker, reachability, base_url):
+    answer, failure = reachability
+    other = MovebankClient(base_url=base_url, username="u", password="p")
+    _upstream_call(mocker, side_effect=[httpx.ConnectError("no such host"), "response"])
+
+    with pytest.raises(httpx.ConnectError):
+        await other._call_api(url=base_url, params=())
+    assert await other._call_api(url=base_url, params=()) == "response"
+
+    assert answer.await_count == 0 and failure.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_the_default_host_is_reported_whatever_the_case_or_trailing_slash(mocker, reachability):
+    answer, _ = reachability
+    c = MovebankClient(base_url="https://WWW.movebank.org/", username="u", password="p")
+    _upstream_call(mocker, return_value="response")
+
+    await c._call_api(url="https://www.movebank.org/x", params=())
+
+    assert answer.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_client_tests_do_not_reach_the_real_reachability_module(mocker, mb_client):
+    """The autouse stub in conftest keeps every other test in this package from
+    writing to Redis or changing the process-wide state."""
+    from app.services import movebank_reachability
+    movebank_reachability.reset()
+    real_client = mocker.patch("app.services.movebank_reachability._client")
+    _upstream_call(mocker, return_value="response")
+
+    await mb_client._call_api(url="https://www.movebank.org/x", params=())
+
+    assert not real_client.called
+    assert movebank_reachability._ever_answered is False
