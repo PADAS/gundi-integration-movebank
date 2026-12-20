@@ -26,8 +26,8 @@ MOVEBANK_CONNECT_FAIL_FAST = env.bool("MOVEBANK_CONNECT_FAIL_FAST", True)
 # that another instance reached Movebank since it began failing, shuts itself
 # down so Cloud Run replaces it. During a real Movebank outage nobody retires.
 MOVEBANK_RETIRE_UNREACHABLE_INSTANCES = env.bool("MOVEBANK_RETIRE_UNREACHABLE_INSTANCES", True)
-# Where a retiring instance asks what address its outbound traffic comes from,
-# for the retirement warning. A plain-text "what is my IP" service; the request
+# Where an instance asks what address its outbound traffic comes from: once
+# when it first gets an answer from Movebank, and when it retires, for the log. A plain-text "what is my IP" service; the request
 # carries no data. Empty turns the lookup off.
 OUTBOUND_ADDRESS_LOOKUP_URL = env.str("OUTBOUND_ADDRESS_LOOKUP_URL", "https://checkip.amazonaws.com")
 # How long a study's attribute list is cached in Redis. This list is study

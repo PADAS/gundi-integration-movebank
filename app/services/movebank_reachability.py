@@ -10,6 +10,7 @@ answer from Movebank never does, and nobody does unless some instance had an
 answer since this instance began failing (the fleet key), so a real Movebank
 outage retires no one.
 """
+import asyncio
 import ipaddress
 import logging
 import os
@@ -39,6 +40,8 @@ _failed_calls = 0
 _first_failure_at = None
 _last_fleet_write_at = None
 _retiring = False
+# Kept so the one-off address log is not garbage-collected mid-flight.
+_address_task = None
 
 
 def _client() -> redis.Redis:
@@ -53,6 +56,8 @@ def _client() -> redis.Redis:
 def reset() -> None:
     """Forget what this process has seen. For tests."""
     global _ever_answered, _failed_calls, _first_failure_at, _last_fleet_write_at, _retiring
+    global _address_task
+    _address_task = None
     _ever_answered = False
     _failed_calls = 0
     _first_failure_at = None
@@ -77,9 +82,23 @@ async def _outbound_address() -> str:
         return "unknown"
 
 
+async def _log_reachable_address() -> None:
+    """Log the outbound address of an instance that reaches Movebank, to set
+    beside the addresses of the instances that retire because they cannot."""
+    try:
+        address = await _outbound_address()
+        logger.info(f"This instance reaches Movebank. Its outbound address {address}.")
+    except Exception as exc:
+        logger.info(f"This instance reaches Movebank. Its outbound address was not logged: {exc}")
+
+
 async def record_answer() -> None:
     """Movebank answered a call from this instance, with any HTTP status."""
-    global _ever_answered, _failed_calls, _first_failure_at, _last_fleet_write_at
+    global _ever_answered, _failed_calls, _first_failure_at, _last_fleet_write_at, _address_task
+    if not _ever_answered:
+        # Once per instance, and not awaited: the Movebank call that got the
+        # answer must not wait on the lookup.
+        _address_task = asyncio.ensure_future(_log_reachable_address())
     _ever_answered = True
     _failed_calls = 0
     _first_failure_at = None

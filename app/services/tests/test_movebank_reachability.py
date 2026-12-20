@@ -251,3 +251,25 @@ async def test_a_retirement_cancelled_during_the_address_lookup_can_happen_later
     release.set()
     assert await reach.record_connect_failure() is True
     kill.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_the_first_answer_logs_the_outbound_address_once(mocker, now, fleet, caplog):
+    lookup = mocker.patch("app.services.movebank_reachability._outbound_address",
+                          new=mocker.AsyncMock(return_value="203.0.113.9"))
+    with caplog.at_level("INFO", logger="app.services.movebank_reachability"):
+        await reach.record_answer()
+        await reach.record_answer()
+        await reach._address_task
+    assert lookup.await_count == 1
+    assert caplog.text.count("This instance reaches Movebank. Its outbound address 203.0.113.9.") == 1
+
+
+@pytest.mark.asyncio
+async def test_the_first_answer_does_not_wait_for_the_address_lookup(mocker, now, fleet):
+    started, release = _blocked_lookup(mocker)
+    await reach.record_answer()          # returns while the lookup is still waiting
+    await started.wait()
+    assert not reach._address_task.done()
+    release.set()
+    await reach._address_task

@@ -125,8 +125,9 @@ another service owns.
   it, provided another instance reached Movebank since it began failing.
   During a real Movebank outage no instance retires.
 - `OUTBOUND_ADDRESS_LOOKUP_URL` (default `https://checkip.amazonaws.com`) —
-  a retiring instance asks this plain-text service for its outbound address
-  and logs it in the retirement warning. Empty turns the lookup off.
+  an instance asks this plain-text service for its outbound address and logs
+  it, once when it first gets an answer from Movebank and again if it retires.
+  Empty turns the lookup off.
 - `ACCESSORY_SETTLING_HOURS` (default 12) — how far back accessory-measurements
   queries re-read, since those records can arrive hours late.
 - `GPS_SETTLING_HOURS` (default 72) — how far back GPS queries re-read, so fixes
