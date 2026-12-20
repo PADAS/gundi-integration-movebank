@@ -13,6 +13,14 @@ STUDY_LISTING_SLOT_WAIT_SECONDS = env.int("STUDY_LISTING_SLOT_WAIT_SECONDS", 45)
 # How long one per-bird pull (or re-read) run may wait, in total across all its
 # queries, for a free connection slot before it skips. 0 skips at once.
 PULL_SLOT_WAIT_SECONDS = env.int("PULL_SLOT_WAIT_SECONDS", 30)
+# When on, a Movebank call that cannot open a connection (connect timeout or
+# connect error) gives up after one retry of the connection itself, about 6
+# seconds, instead of being tried again by the client's retry loop. A call that
+# cannot connect holds a connection slot and a request seat the whole time, so
+# giving up early returns both. Read timeouts, 5xx and 429 answers are retried
+# as before. false restores the client's own retries (about a minute per call
+# that cannot connect).
+MOVEBANK_CONNECT_FAIL_FAST = env.bool("MOVEBANK_CONNECT_FAIL_FAST", True)
 # How long a study's attribute list is cached in Redis. This list is study
 # configuration (which fields the study advertises for a sensor type), so it
 # changes only when a study owner reconfigures. Caching it shared-per-study
@@ -112,6 +120,12 @@ OBSERVATIONS_BATCH_SIZE = env.int("OBSERVATIONS_BATCH_SIZE", 200)
 # Both stay well inside the 540s step cancel even when raised late in a step.
 BACKFILL_NO_SLOT_RETRY_DELAY_SECONDS = env.int("BACKFILL_NO_SLOT_RETRY_DELAY_SECONDS", 15)
 BACKFILL_RATE_LIMIT_RETRY_DELAY_SECONDS = env.int("BACKFILL_RATE_LIMIT_RETRY_DELAY_SECONDS", 45)
+# The wait after a backfill step could not open a connection to Movebank. The
+# attempt counts toward BACKFILL_MAX_ATTEMPTS; with MOVEBANK_CONNECT_FAIL_FAST
+# on, the failure itself takes seconds, so this wait is what keeps a bird from
+# being abandoned in under two minutes of Movebank being unreachable (with 60
+# it takes roughly four to six minutes, as it did before failing fast).
+BACKFILL_UNREACHABLE_RETRY_DELAY_SECONDS = env.int("BACKFILL_UNREACHABLE_RETRY_DELAY_SECONDS", 60)
 
 # Lease on a running backfill step (one per individual). The step renews it every
 # third of this period; a step that dies without handing off loses it after one

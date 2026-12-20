@@ -9,6 +9,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+import httpx
 import pydantic
 import redis.asyncio as redis_asyncio
 from dateutil.parser import parse as parse_date
@@ -2578,7 +2579,15 @@ async def _run_backfill_step(integration, action_config: BackfillEventsForIndivi
     except Exception as exc:
         attempts = await job.incr_attempts(ind.id)
         if attempts <= BACKFILL_MAX_ATTEMPTS:
-            await _delay_before_retrigger(settings.BACKFILL_NO_SLOT_RETRY_DELAY_SECONDS)
+            # A call that could not connect fails within seconds when
+            # MOVEBANK_CONNECT_FAIL_FAST is on, so the wait has to supply the
+            # spacing the client's own retries used to: otherwise an outage of
+            # a minute or two would use up every attempt.
+            unreachable = isinstance(exc, (httpx.ConnectTimeout, httpx.ConnectError))
+            await _delay_before_retrigger(
+                settings.BACKFILL_UNREACHABLE_RETRY_DELAY_SECONDS if unreachable
+                else settings.BACKFILL_NO_SLOT_RETRY_DELAY_SECONDS
+            )
             await _publish_next_step(job, integration_id, action_config, lease)
             logger.info(f"Backfill {action_config.job_id}/{ind.id}: attempt {attempts} failed ({exc}); retrying")
             return {"status": "retry", "attempts": attempts}

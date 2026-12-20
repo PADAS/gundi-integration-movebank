@@ -6,6 +6,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 from unittest.mock import ANY, AsyncMock, MagicMock
 
+import httpx
 import pytest
 
 from app.actions.client import IndividualState
@@ -1795,6 +1796,37 @@ async def test_backfill_individual_movebank_rate_limit_pauses_without_counting_a
     mock_step_claim_and_delay.assert_awaited_once_with(45)
     assert mock_trigger.await_count == 1
     assert mock_trigger.await_args_list[0].kwargs["config"].step_seq == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [httpx.ConnectTimeout("timed out"), httpx.ConnectError("refused")])
+async def test_backfill_individual_unreachable_movebank_waits_longer_before_the_next_attempt(
+        mocker, integration, mock_auth_config, mock_movebank_client, mock_state_store,
+        mock_step_claim_and_delay, error,
+):
+    """A call that cannot connect now fails in seconds, not a minute. The
+    attempt still counts, but the wait before the next one keeps a short outage
+    from using up every attempt."""
+    from app.actions.configurations import BackfillEventsForIndividualConfig
+    from datetime import datetime, timezone
+    mock_movebank_client.get_individual_events_by_time = mocker.MagicMock(side_effect=error)
+    mock_incr = mocker.patch("app.actions.backfill_queue.BackfillJob.incr_attempts", AsyncMock(return_value=1))
+    mock_trigger = mocker.patch("app.actions.handlers.trigger_action", AsyncMock())
+    mocker.patch("app.actions.handlers.settings.BACKFILL_NO_SLOT_RETRY_DELAY_SECONDS", 15)
+    mocker.patch("app.actions.handlers.settings.BACKFILL_UNREACHABLE_RETRY_DELAY_SECONDS", 60)
+
+    result = await action_backfill_events_for_individual(
+        integration=integration,
+        action_config=BackfillEventsForIndividualConfig(
+            study_id="12345", individual=INDIVIDUAL_ROW, job_id="job-1",
+            start=datetime(2024, 1, 1, tzinfo=timezone.utc), end=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        ),
+    )
+
+    assert result == {"status": "retry", "attempts": 1}
+    assert mock_incr.await_count == 1
+    mock_step_claim_and_delay.assert_awaited_once_with(60)
+    assert mock_trigger.await_count == 1
 
 
 @pytest.mark.asyncio

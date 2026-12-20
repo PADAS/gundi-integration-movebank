@@ -114,6 +114,11 @@ another service owns.
 - `PULL_SLOT_WAIT_SECONDS` (default 30) — how long one per-bird pull or re-read
   run waits, in total across all its queries, for a free connection slot
   before it skips. 0 skips at once.
+- `MOVEBANK_CONNECT_FAIL_FAST` (default true) — a Movebank call that cannot
+  open a connection gives up after one connection retry (about 6 seconds)
+  instead of retrying for about a minute while holding its connection slot.
+  Read timeouts, 5xx and 429 answers are retried as before. `false` restores
+  the client's own retries.
 - `ACCESSORY_SETTLING_HOURS` (default 12) — how far back accessory-measurements
   queries re-read, since those records can arrive hours late.
 - `GPS_SETTLING_HOURS` (default 72) — how far back GPS queries re-read, so fixes

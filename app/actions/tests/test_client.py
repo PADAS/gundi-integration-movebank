@@ -232,3 +232,26 @@ async def test_accessible_study_returns_a_partially_shared_study(mb_client, call
 async def test_accessible_study_is_none_when_the_account_cannot_read_it(mb_client, call_api, body):
     call_api.return_value = _csv_response(body)
     assert await mb_client.get_accessible_study(study_id="30") is None
+
+
+def _built(mocker, setting, **kwargs):
+    mocker.patch("app.actions.client.settings.MOVEBANK_CONNECT_FAIL_FAST", setting)
+    return MovebankClient(base_url="https://x", username="u", password="p", **kwargs)
+
+
+def test_client_fails_fast_on_connection_failures_by_default(mocker):
+    c = _built(mocker, True)
+    assert c.retry_connect_failures is False
+    assert c.max_retries == 1
+
+
+def test_client_keeps_the_library_defaults_when_fail_fast_is_off(mocker):
+    c = _built(mocker, False)
+    assert c.retry_connect_failures is True
+    assert c.max_retries == _MovebankClient.DEFAULT_CONNECTION_RETRIES
+
+
+def test_client_keeps_a_callers_own_retry_options(mocker):
+    c = _built(mocker, True, retry_connect_failures=True, max_http_retries=4)
+    assert c.retry_connect_failures is True
+    assert c.max_retries == 4

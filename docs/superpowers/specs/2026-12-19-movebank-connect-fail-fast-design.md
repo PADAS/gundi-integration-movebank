@@ -104,6 +104,13 @@ On a healthy instance, a brief network blip that today's retries would ride
 out (up to a minute) now fails the listing or the bird pull after two attempts.
 It is retried on the next cycle. Two attempts, not one, keep some tolerance.
 
+A backfill step counts a connection failure as one of its six consecutive
+attempts before abandoning the bird. Failing in 6 seconds instead of a minute
+would use those up in under two minutes, so after a connection failure the
+step waits `BACKFILL_UNREACHABLE_RETRY_DELAY_SECONDS` (default 60, with the
+usual jitter and 60-second cap) before the next attempt instead of 15. That
+keeps abandonment at roughly four to six minutes of Movebank being unreachable.
+
 ## Rollout and rollback
 
 1. Release movebank-client 1.3.3 (GitHub release publishes to PyPI).
