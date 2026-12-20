@@ -308,3 +308,14 @@ def fake_backfill_redis():
     # Expose the backing store so tests can assert TTLs and simulate expiry.
     client.store = store
     return client
+
+
+@pytest.fixture(autouse=True)
+def no_reachability_reports(mocker):
+    """A client built in a test must not report to movebank_reachability: the
+    real module keeps process-wide state and writes to Redis. Its own tests
+    are in app/services/tests; tests here that check the reporting patch
+    these again."""
+    mocker.patch("app.actions.client.movebank_reachability.record_answer", new=AsyncMock())
+    mocker.patch("app.actions.client.movebank_reachability.record_connect_failure",
+                 new=AsyncMock(return_value=False))
