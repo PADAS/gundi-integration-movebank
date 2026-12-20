@@ -123,7 +123,17 @@ async def record_connect_failure() -> bool:
     if not others_reach_movebank or _retiring or _ever_answered:
         return False
     _retiring = True
-    address = await _outbound_address()
+    try:
+        address = await _outbound_address()
+    except BaseException:
+        # Cancelled with the pull that was failing: nothing was signalled, so
+        # a later failure must be able to retire the instance.
+        _retiring = False
+        raise
+    # The lookup took time. No await from here to the signal.
+    if _ever_answered:
+        _retiring = False
+        return False
     logger.warning(
         f"This instance cannot reach Movebank ({_failed_calls} calls could not connect over "
         f"{failing_for:.0f}s, none answered) while other instances can; shutting it down so "

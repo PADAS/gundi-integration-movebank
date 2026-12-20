@@ -205,3 +205,49 @@ async def test_an_address_lookup_answer_that_is_not_an_address_is_not_logged(moc
         assert await _fail(now, 5, over=30) is True
     assert "outbound address unknown" in caplog.text
     assert "captive" not in caplog.text
+
+
+def _blocked_lookup(mocker):
+    """An address lookup that waits until the test lets it go."""
+    import asyncio
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def lookup():
+        started.set()
+        await release.wait()
+        return "203.0.113.7"
+    mocker.patch("app.services.movebank_reachability._outbound_address", new=lookup)
+    return started, release
+
+
+@pytest.mark.asyncio
+async def test_an_answer_that_arrives_during_the_address_lookup_stops_the_retirement(mocker, now, kill, fleet):
+    import asyncio
+    started, release = _blocked_lookup(mocker)
+    await _fail(now, 4, over=30)
+    retiring = asyncio.ensure_future(reach.record_connect_failure())
+    await started.wait()
+
+    await reach.record_answer()     # another call on this instance got through
+    release.set()
+
+    assert await retiring is False
+    assert not kill.called
+
+
+@pytest.mark.asyncio
+async def test_a_retirement_cancelled_during_the_address_lookup_can_happen_later(mocker, now, kill, fleet):
+    import asyncio
+    started, release = _blocked_lookup(mocker)
+    await _fail(now, 4, over=30)
+    retiring = asyncio.ensure_future(reach.record_connect_failure())
+    await started.wait()
+
+    retiring.cancel()               # the pull that was failing ran out of time
+    with pytest.raises(asyncio.CancelledError):
+        await retiring
+    assert not kill.called
+
+    release.set()
+    assert await reach.record_connect_failure() is True
+    kill.assert_called_once()
